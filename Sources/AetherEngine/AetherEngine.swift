@@ -2958,6 +2958,18 @@ public final class AetherEngine: ObservableObject {
     /// Sodalite#242: the narrow write for `setNormalizationGain`, same reason as the delay above.
     func setLoadedNormalizationGain(_ gainDB: Double?) { loadedOptions.normalizationGainDB = gainDB }
 
+    /// Narrow write for `setSoftwareLiveRewind`, so mid-session DVR hot-enable/disable survives
+    /// any subsequent internal reopen that replays `loadedOptions`.
+    func setLoadedSoftwareLiveRewind(
+        windowSeconds: Double?,
+        retention: SoftwareDVRRetentionOptions?,
+        byteBudget: Int?
+    ) {
+        loadedOptions.dvrWindowSeconds = windowSeconds
+        loadedOptions.softwareDVRRetention = windowSeconds != nil ? retention : nil
+        loadedOptions.liveDVRByteBudget = windowSeconds != nil ? byteBudget : nil
+    }
+
     /// AE#464 round 2: the fourth narrow write, and the one that makes a session-preserving reload
     /// preserve the session's transport. `autoplay` describes a MOUNT, and a rebuild is not a mount;
     /// writing the session's own transport state here is what both reload branches then replay,

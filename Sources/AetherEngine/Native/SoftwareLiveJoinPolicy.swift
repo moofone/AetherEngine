@@ -85,6 +85,19 @@ struct SoftwareLiveJoinPolicy: Equatable {
         return .place(targetPts: newestPts - leadSeconds)
     }
 
+    /// Zero-wait join placement for `LoadOptions.liveFastJoin` on a ring-backed live session.
+    /// Skips an already-buffered connect burst immediately without waiting for `minimumSettleSeconds`
+    /// or `maximumSettleSeconds`, and otherwise starts immediately at `.fromStart`.
+    static func fastJoinDecision(
+        firstPts: Double,
+        newestPts: Double,
+        leadSeconds: Double = Self.leadSeconds
+    ) -> Decision {
+        let span = newestPts - firstPts
+        guard span.isFinite, span >= leadSeconds + Self.minimumSkipSeconds else { return .fromStart }
+        return .place(targetPts: newestPts - leadSeconds)
+    }
+
     // MARK: - Keyframe alignment (AE#844)
 
     /// What a join that kept its cursor does before the first packet is fed.
@@ -140,12 +153,16 @@ struct SoftwareLiveJoinPolicy: Equatable {
 
     /// `cursorSeq` is where the join stands, `keyframe` the first keyframe at or after it,
     /// `wantedLead` the join's `alignmentLead`, `newestPts` the newest media now, `waited` the time
-    /// since the join was decided.
+    /// since the join was decided. When `fastJoin` is true, snaps immediately once a keyframe is
+    /// present and bounds the missing-keyframe wait to `directLiveFastJoinAlignmentWaitSeconds`.
     static func alignment(cursorSeq: Int, keyframe: (seq: Int, pts: Double)?, wantedLead: Double?,
-                          newestPts: Double, waited: TimeInterval, sourceEnded: Bool) -> Alignment {
-        let giveUp = sourceEnded || waited >= maximumAlignmentWaitSeconds
+                          newestPts: Double, waited: TimeInterval, sourceEnded: Bool,
+                          fastJoin: Bool = false) -> Alignment {
+        let maxWait = fastJoin ? directLiveFastJoinAlignmentWaitSeconds : maximumAlignmentWaitSeconds
+        let giveUp = sourceEnded || waited >= maxWait
         guard let keyframe else { return giveUp ? .stay : .wait }
         guard keyframe.seq > cursorSeq else { return .stay }
+        if fastJoin { return .snap }
         guard !giveUp, let wantedLead, newestPts.isFinite else { return .snap }
         return newestPts - keyframe.pts >= wantedLead ? .snap : .wait
     }

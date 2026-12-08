@@ -551,6 +551,65 @@ final class SoftwarePlaybackHost {
         guard let ring = dvrRing, !dvrRingHoldsCushionOnly else { return false }
         return ring.setLimits(limits, availableBytes: availableBytes)
     }
+
+    /// Hot-enables disk-backed DVR retention on an active standby ring without reconnecting the stream.
+    @discardableResult
+    func enableLiveDVR(
+        windowSeconds window: Double,
+        retention: SoftwareDVRRetentionOptions? = nil,
+        requestedBytes: Int? = nil
+    ) -> Bool {
+        guard isLive, !stopRequested, let ring = dvrRing else { return false }
+        if !ring.isStandbyMode {
+            return !dvrRingHoldsCushionOnly
+        }
+        let base = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("aether-segments", isDirectory: true)
+        let scratch = base.appendingPathComponent("dvr-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+            let available = (try? base.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?
+                .volumeAvailableCapacity.map(Int64.init)
+            let claim = RetentionClaims.shared.claim(volumeAvailableBytes: available) {
+                PacketRingBuffer.liveByteBudget(volumeAvailableBytes: $0, requestedBytes: requestedBytes)
+            }
+            let budget = claim.bytes
+            guard ring.enableDiskRetention(windowSeconds: window, scratch: scratch,
+                                           byteBudget: budget, retention: retention) else {
+                claim.release()
+                try? FileManager.default.removeItem(at: scratch)
+                return false
+            }
+            claim.track { [weak ring] in ring?.diskBytes ?? 0 }
+            retentionClaims.append(claim)
+            dvrRingHoldsCushionOnly = false
+            EngineLog.emit(
+                "[SWHost] DVR ring hot-enabled window=\(String(format: "%.0f", window))s budget=\(budget >> 20)MiB scratch=\(scratch.lastPathComponent)",
+                category: .swPlayback
+            )
+            return true
+        } catch {
+            EngineLog.emit("[SWHost] DVR ring hot-enable failed (\(error)); reload required", category: .swPlayback)
+            return false
+        }
+    }
+
+    /// Returns an active disk-backed DVR ring to zero-disk standby mode without interrupting playback.
+    @discardableResult
+    func disableLiveDVR() -> Bool {
+        guard isLive, !stopRequested, let ring = dvrRing else { return false }
+        dvrRingHoldsCushionOnly = true
+        guard !ring.isStandbyMode else { return true }
+        ring.disableDiskRetention()
+        let oldClaims = retentionClaims
+        retentionClaims.removeAll()
+        if !oldClaims.isEmpty {
+            BlockingWork.detached { oldClaims.forEach { $0.release() } }
+        }
+        EngineLog.emit("[SWHost] DVR ring returned to standby (zero-disk) in place", category: .swPlayback)
+        return true
+    }
+
     var liveDVRBytes: Int? { dvrRing?.retainedBytes }
 
     // MARK: - AE#1100 live audio switch in place
@@ -1468,6 +1527,7 @@ final class SoftwarePlaybackHost {
         dvrWindowSeconds: Double? = nil,
         dvrRetention: SoftwareDVRRetentionOptions? = nil,
         liveDVRByteBudget: Int? = nil,
+        standbyDVR: Bool = false,
         forwardBufferSegments: Int? = nil,
         packetCacheStorage: SoftwarePacketCacheStorage = .automatic,
         sessionCacheByteBudget: Int? = nil
@@ -1500,6 +1560,9 @@ final class SoftwarePlaybackHost {
         if isLive, let window = dvrWindowSeconds {
             _ = prepareLiveDVR(windowSeconds: window, retention: dvrRetention,
                                requestedBytes: liveDVRByteBudget)
+        } else if isLive, standbyDVR {
+            dvrRing = PacketRingBuffer(standbyWindowSeconds: 8.0, standbyMaxBytes: 16 << 20)
+            dvrRingHoldsCushionOnly = true
         } else if isLive, !liveFastJoin, let cushion = LiveEdgePolicy.edgeCushion(liveEdgeCushionSeconds) {
             // The plain live feeder plays packets as the demuxer reads them, so there is nothing to
             // play behind. A ring as deep as the loopback's cushion window gives the join one, unless
@@ -3172,10 +3235,20 @@ final class SoftwarePlaybackHost {
         let demuxer: Demuxer?
         let audioOutput: AudioOutput?
         let videoLayerDetachTask: Task<Void, Never>?
+        let dvrRing: PacketRingBuffer?
+        let retentionClaims: [RetentionClaims.Claim]
 
         func finishInBackground() {
             if let demuxer {
                 BlockingWork.detached { demuxer.close() }
+            }
+            if dvrRing != nil || !retentionClaims.isEmpty {
+                let ring = dvrRing
+                let claims = retentionClaims
+                BlockingWork.detached {
+                    ring?.close()
+                    claims.forEach { $0.release() }
+                }
             }
             if let audioOutput {
                 let detach = videoLayerDetachTask
@@ -3221,13 +3294,22 @@ final class SoftwarePlaybackHost {
             // context that is still open rather than one freed out from under it.
             stillQueue.async { extractor.close() }
         }
-        dvrRing?.close()
-        dvrRing = nil
+        var detachedRing: PacketRingBuffer?
+        var detachedClaims: [RetentionClaims.Claim] = []
+        if detachAudioStop {
+            detachedRing = dvrRing
+            dvrRing = nil
+            detachedClaims = retentionClaims
+            retentionClaims.removeAll()
+        } else {
+            dvrRing?.close()
+            dvrRing = nil
+            retentionClaims.forEach { $0.release() }
+            retentionClaims.removeAll()
+        }
         liveAudioSelection = nil
         liveAlternateAudioStreams = [:]
         liveReferenceAudioStreamIndex = -1
-        retentionClaims.forEach { $0.release() }
-        retentionClaims.removeAll()
         liveEdgeLock.lock()
         sessionStartPts = .nan
         liveJoinPolicy = SoftwareLiveJoinPolicy()
@@ -3262,7 +3344,9 @@ final class SoftwarePlaybackHost {
         return DetachedTeardown(
             demuxer: heldDemuxer,
             audioOutput: detachedAudioOutput,
-            videoLayerDetachTask: detachTask
+            videoLayerDetachTask: detachTask,
+            dvrRing: detachedRing,
+            retentionClaims: detachedClaims
         )
     }
 
@@ -3443,6 +3527,7 @@ final class SoftwarePlaybackHost {
             let recoverCursor: @Sendable (Int) -> Void = { [weak self] old in
                 self?.recoverEvictedFeedCursor(from: old, ring: ring)
             }
+            let fastJoin = liveFastJoin
             // Where the live join starts, once the connect burst has landed (see the policy). Nil
             // while it is still landing; the feeder asks again a moment later.
             let liveJoinPlacement: @Sendable () -> SoftwareLiveJoinPolicy.Decision? = { [weak self] in
@@ -3450,6 +3535,13 @@ final class SoftwarePlaybackHost {
                 self.liveEdgeLock.lock()
                 defer { self.liveEdgeLock.unlock() }
                 guard self.sessionStartPts.isFinite, self.newestSourcePts.isFinite else { return nil }
+                if fastJoin && self.liveHoldback.edgeCushionSeconds == nil {
+                    return SoftwareLiveJoinPolicy.fastJoinDecision(
+                        firstPts: self.sessionStartPts,
+                        newestPts: self.newestSourcePts,
+                        leadSeconds: self.liveHoldback.joinLeadSeconds
+                    )
+                }
                 return self.liveJoinPolicy.observe(firstPts: self.sessionStartPts,
                                                    newestPts: self.newestSourcePts,
                                                    at: ProcessInfo.processInfo.systemUptime,
@@ -3518,6 +3610,7 @@ final class SoftwarePlaybackHost {
                     readCursor: readCursor,
                     advanceCursor: advanceCursor,
                     recoverCursor: recoverCursor,
+                    liveFastJoin: fastJoin,
                     liveJoinPlacement: liveJoinPlacement,
                     liveHoldback: liveHoldback,
                     newestSourcePts: newestSourcePts,
@@ -3823,6 +3916,7 @@ final class SoftwarePlaybackHost {
         readCursor: @Sendable () -> Int,
         advanceCursor: @Sendable (Int) -> Void,
         recoverCursor: @Sendable (Int) -> Void,
+        liveFastJoin: Bool = false,
         liveJoinPlacement: @Sendable () -> SoftwareLiveJoinPolicy.Decision? = { .fromStart },
         liveHoldback: @Sendable () -> SoftwareLiveHoldback = { .continuous },
         newestSourcePts: @Sendable () -> Double = { .nan },
@@ -3858,12 +3952,28 @@ final class SoftwarePlaybackHost {
         var preArmPacketsFed = 0
         var hadLead = false
         var rebuffering = false
+        var fastJoinSteadyLeadReached = false
+        var fastJoinStallCount = 0
         var lastLowLeadLog = DispatchTime(uptimeNanoseconds: 0)
         var feederGeneration = seekGeneration()
+        func effectiveFastJoinResumeLead() -> Double {
+            guard liveFastJoin else { return AudioLookaheadPolicy.rebufferResumeLeadSeconds }
+            return AudioLookaheadPolicy.directLiveResumeLeadSeconds(
+                steadyLeadReached: fastJoinSteadyLeadReached,
+                stallCount: fastJoinStallCount
+            )
+        }
+        func effectivePumpTargetLead() -> Double {
+            guard liveFastJoin else { return AudioLookaheadPolicy.targetLeadSeconds }
+            return AudioLookaheadPolicy.directLiveTargetAudioLeadSeconds(
+                resumeLeadSeconds: effectiveFastJoinResumeLead()
+            )
+        }
         func pumpAudio(epoch audioEpoch: UInt64) {
             let audio = audioSelection.snapshot
             guard let aDec = audio.decoder, let aOut = audioOutput, audio.streamIndex >= 0 else { return }
             var seq = audioLookahead.align(to: readCursor())
+            let pumpTargetLead = effectivePumpTargetLead()
             func pumpIteration() -> Bool {
                 guard readCursor() >= ring.seqBounds.first,
                       seekGeneration() == feederGeneration else { return false }
@@ -3872,7 +3982,8 @@ final class SoftwarePlaybackHost {
                     clockArmed: armed,
                     preArmPacketsFed: preArmPacketsFed,
                     lastFedAudioPTS: audioLookahead.lastFedAudioPTS,
-                    clockSeconds: aOut.currentTimeSeconds
+                    clockSeconds: aOut.currentTimeSeconds,
+                    targetLeadSeconds: pumpTargetLead
                 ) == .feed else { return false }
                 guard seq < ring.seqBounds.end else { return false }  // live edge: nothing to pump yet
                 // Audit PERF-101: the kind is in the index, so the video packets this pump skips are
@@ -3933,6 +4044,7 @@ final class SoftwarePlaybackHost {
                 let newest = newestSourcePts()
                 let ahead = newest.isFinite ? newest - clock : 0
                 let cushion = liveHoldback().resumeCushionSeconds
+                let resumeLead = cushion == nil ? effectiveFastJoinResumeLead() : AudioLookaheadPolicy.rebufferResumeLeadSeconds
                 switch AudioLookaheadPolicy.clockAction(
                     rebuffering: rebuffering,
                     lastFedAudioPTS: lastPTS,
@@ -3940,10 +4052,14 @@ final class SoftwarePlaybackHost {
                     atRingEnd: audioLookahead.current >= ring.seqBounds.end,
                     sourceEnded: sourceEnded(),
                     bufferedAheadSeconds: ahead,
-                    resumeCushionSeconds: cushion
+                    resumeCushionSeconds: cushion,
+                    resumeLeadSeconds: resumeLead
                 ) {
                 case .pauseForRebuffer:
                     rebuffering = true
+                    if liveFastJoin && fastJoinSteadyLeadReached {
+                        fastJoinStallCount += 1
+                    }
                     // Clock first, flag second: `isRebuffering` reaches the main actor on its own hop,
                     // and a reader there must never see the flag over a clock that still runs.
                     aOut.pause()
@@ -4000,6 +4116,9 @@ final class SoftwarePlaybackHost {
                     // Decode-lag visibility for device logs: only after lead was once
                     // healthy (startup fill must not trip it), rate-limited to one per 5 s.
                     if lead >= 0.5 { hadLead = true }
+                    if lead >= AudioLookaheadPolicy.rebufferResumeLeadSeconds {
+                        fastJoinSteadyLeadReached = true
+                    }
                     if hadLead, lead < 0.1, !rebuffering {
                         let now = DispatchTime.now()
                         if now.uptimeNanoseconds &- lastLowLeadLog.uptimeNanoseconds > 5_000_000_000 {
@@ -4036,6 +4155,8 @@ final class SoftwarePlaybackHost {
                 feederGeneration = generation
                 preArmPacketsFed = 0
                 hadLead = false
+                fastJoinSteadyLeadReached = false
+                fastJoinStallCount = 0
                 if rebuffering { noteRebuffering(false) }
                 rebuffering = false
                 resumePlacement = nil
@@ -4089,7 +4210,8 @@ final class SoftwarePlaybackHost {
                 let waited = ProcessInfo.processInfo.systemUptime - since
                 switch SoftwareLiveJoinPolicy.alignment(cursorSeq: cursor, keyframe: keyframe,
                                                         wantedLead: liveJoinAlignLead, newestPts: newest,
-                                                        waited: waited, sourceEnded: sourceEnded()) {
+                                                        waited: waited, sourceEnded: sourceEnded(),
+                                                        fastJoin: liveFastJoin) {
                 case .wait:
                     condition.lock()
                     autoreleasepool {

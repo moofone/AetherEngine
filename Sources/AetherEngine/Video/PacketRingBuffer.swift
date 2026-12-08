@@ -90,19 +90,28 @@ final class PacketRingBuffer: @unchecked Sendable {
 
     // MARK: - State
 
+    private static let memoryChunkID = UInt32.max
+
     private let lock = NSLock()
     private let writeLock = NSLock()
-    private let windowSeconds: Double
-    private let byteBudget: Int
+    private var windowSeconds: Double
+    private var byteBudget: Int
     /// An opt-in capacity lease applies a strict startup and playback cap to this chunk spool.
     /// Callers without retention leases retain their original byteBudget behavior.
-    private let strictRetention: Bool
-    private let startupMaximumBytes: Int
-    private let playbackCushionBytes: Int
-    private let playbackCushionSeconds: Double
+    private var strictRetention: Bool
+    private var startupMaximumBytes: Int
+    private var playbackCushionBytes: Int
+    private var playbackCushionSeconds: Double
     private let retentionPolicy = LiveDVRRetentionPolicy()
-    private let chunkTargetBytes: Int
-    private let scratch: URL
+    private var chunkTargetBytes: Int
+    private var scratch: URL
+    private var hasScratchDir: Bool
+    private var memoryOnly: Bool
+    private let standbyWindowSeconds: Double
+    private let standbyMaxBytes: Int
+    private var memoryPayloads: [Int: Data] = [:]
+    /// Sequence floor for disk-backed rewind history after transitioning from standby to disk.
+    private var retentionFloorSeq: Int = 0
     private let writeAll: WriteAll
 
     /// The retained span is `entries[head...]`; the dead prefix is compacted away in batches.
@@ -143,6 +152,10 @@ final class PacketRingBuffer: @unchecked Sendable {
          writeAll: WriteAll? = nil) throws {
         self.windowSeconds = windowSeconds
         self.scratch = scratch
+        self.hasScratchDir = true
+        self.memoryOnly = false
+        self.standbyWindowSeconds = 8.0
+        self.standbyMaxBytes = 16 << 20
         self.byteBudget = max(0, byteBudget)
         self.strictRetention = retention != nil
         self.startupMaximumBytes = max(1, min(retention?.startupMaximumBytes ?? .max, self.byteBudget))
@@ -156,6 +169,115 @@ final class PacketRingBuffer: @unchecked Sendable {
         self.chunkTargetBytes = max(1, min(target, Int(UInt32.max / 2)))
         self.writeAll = writeAll ?? Self.pwriteAll
         self.markerFD = SessionDirectoryLiveness.acquire(sessionDir: scratch, logPrefix: "[PacketRingBuffer]")
+    }
+
+    /// Zero-disk standby ring for fast-join live previews that may hot-enable disk DVR retention
+    /// on expand without reconnecting the upstream stream.
+    init(standbyWindowSeconds: Double = 8.0, standbyMaxBytes: Int = 16 << 20,
+         chunkTargetBytes: Int = 4 << 20, writeAll: WriteAll? = nil) {
+        self.windowSeconds = standbyWindowSeconds
+        self.scratch = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        self.hasScratchDir = false
+        self.memoryOnly = true
+        self.standbyWindowSeconds = max(1.0, standbyWindowSeconds)
+        self.standbyMaxBytes = max(1 << 20, standbyMaxBytes)
+        self.byteBudget = self.standbyMaxBytes
+        self.strictRetention = false
+        self.startupMaximumBytes = self.standbyMaxBytes
+        self.playbackCushionBytes = 0
+        self.playbackCushionSeconds = 0
+        self.chunkTargetBytes = max(1, min(chunkTargetBytes, Int(UInt32.max / 2)))
+        self.writeAll = writeAll ?? Self.pwriteAll
+        self.markerFD = -1
+    }
+
+    /// Transitions a standby ring to disk-backed DVR retention without interrupting active readers/feeders.
+    @discardableResult
+    func enableDiskRetention(
+        windowSeconds: Double,
+        scratch: URL,
+        byteBudget: Int = .max,
+        retention: SoftwareDVRRetentionOptions? = nil,
+        chunkTargetBytes: Int = 4 << 20
+    ) -> Bool {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        lock.lock()
+        guard !closed else { lock.unlock(); return false }
+        if !memoryOnly { lock.unlock(); return true }
+        let resolvedBudget = max(0, byteBudget)
+        let strict = retention != nil
+        let startupCap = max(1, min(retention?.startupMaximumBytes ?? .max, resolvedBudget))
+        let target = retention == nil
+            ? min(chunkTargetBytes, max(64 << 10, resolvedBudget / 16))
+            : min(chunkTargetBytes, max(1, startupCap / 16))
+        self.windowSeconds = windowSeconds
+        self.scratch = scratch
+        self.hasScratchDir = true
+        self.byteBudget = resolvedBudget
+        self.strictRetention = strict
+        self.startupMaximumBytes = startupCap
+        self.playbackCushionBytes = retention?.playbackCushionBytes ?? 0
+        self.playbackCushionSeconds = retention?.playbackCushionSeconds ?? 0
+        self.chunkTargetBytes = max(1, min(target, Int(UInt32.max / 2)))
+        self.markerFD = SessionDirectoryLiveness.acquire(sessionDir: scratch, logPrefix: "[PacketRingBuffer]")
+        self.memoryOnly = false
+        self.awaitingKeyframe = false
+        self.writesSuspended = false
+        self.retentionFloorSeq = firstSeq + (entries.count - head)
+        lock.unlock()
+        return true
+    }
+
+    /// Transitions a disk-backed ring back to zero-disk standby mode and deletes its scratch dir asynchronously.
+    func disableDiskRetention() {
+        writeLock.lock()
+        lock.lock()
+        guard !closed, !memoryOnly else {
+            lock.unlock()
+            writeLock.unlock()
+            return
+        }
+        memoryOnly = true
+        strictRetention = false
+        awaitingKeyframe = false
+        writesSuspended = false
+        // Drop disk-backed entries so readers never chase unlinked chunks; any in-RAM packets remain readable.
+        if let firstMemIdx = entries[head...].firstIndex(where: { $0.chunk == Self.memoryChunkID }) {
+            dropEntriesLocked(upTo: firstMemIdx)
+        } else {
+            dropEntriesLocked(upTo: entries.count)
+        }
+        compactIfDueLocked()
+        retentionFloorSeq = firstSeq + (entries.count - head)
+        chunks = []
+        retainedDiskBytes = 0
+        readHandles = []
+        let oldScratch = scratch
+        let hadDir = hasScratchDir
+        hasScratchDir = false
+        let oldMarker = markerFD
+        markerFD = -1
+        lock.unlock()
+        tail = nil
+        tailOffset = 0
+        nextChunkID = 0
+        writeLock.unlock()
+
+        if hadDir {
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? FileManager.default.removeItem(at: oldScratch)
+                if oldMarker >= 0 { Darwin.close(oldMarker) }
+            }
+        } else if oldMarker >= 0 {
+            Darwin.close(oldMarker)
+        }
+    }
+
+    var isStandbyMode: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return memoryOnly
     }
 
     deinit {
@@ -180,14 +302,22 @@ final class PacketRingBuffer: @unchecked Sendable {
         residentBytes = 0
         awaitingKeyframe = false
         readHandles = []
+        memoryPayloads.removeAll()
+        let oldScratch = scratch
+        let hadDir = hasScratchDir
+        hasScratchDir = false
         let marker = markerFD
         markerFD = -1
         lock.unlock()
 
-        DispatchQueue.global(qos: .userInitiated).async { [scratch] in
-            try? FileManager.default.removeItem(at: scratch)
-            // Released after the removal, so the directory reads live until it is gone.
-            if marker >= 0 { Darwin.close(marker) }
+        if hadDir {
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? FileManager.default.removeItem(at: oldScratch)
+                // Released after the removal, so the directory reads live until it is gone.
+                if marker >= 0 { Darwin.close(marker) }
+            }
+        } else if marker >= 0 {
+            Darwin.close(marker)
         }
     }
 
@@ -210,6 +340,42 @@ final class PacketRingBuffer: @unchecked Sendable {
             tail = nil
             if strictRetention { return }
             throw Failure.closed
+        }
+        if memoryOnly {
+            var flags: UInt8 = 0
+            if isKeyframe { flags |= Entry.keyframeFlag }
+            if isVideo { flags |= Entry.videoFlag }
+            let payload = Data(bytes)
+            let entry = Entry(pts: pts, offset: 0, length: UInt32(bytes.count),
+                              chunk: Self.memoryChunkID, flags: flags,
+                              stream: Int16(clamping: streamIndex < 0 ? -1 : streamIndex))
+            lock.lock()
+            guard !closed else {
+                lock.unlock()
+                throw Failure.closed
+            }
+            let seq = firstSeq + (entries.count - head)
+            if isKeyframe { keyframeSeqs.append(seq) }
+            entries.append(entry)
+            memoryPayloads[seq] = payload
+            residentBytes += bytes.count
+            awaitingKeyframe = false
+            if pts > edge { edge = pts }
+            let cutoff = edge - standbyWindowSeconds
+            var dropTo = head
+            while dropTo < entries.count - 1 && (entries[dropTo].pts < cutoff || residentBytes > standbyMaxBytes) {
+                dropTo += 1
+                if entries[dropTo - 1].pts >= cutoff && residentBytes - Int(entries[dropTo - 1].length) <= standbyMaxBytes {
+                    break
+                }
+            }
+            if dropTo > head { dropEntriesLocked(upTo: dropTo) }
+            while residentBytes > standbyMaxBytes && head < entries.count - 1 {
+                dropEntriesLocked(upTo: head + 1)
+            }
+            compactIfDueLocked()
+            lock.unlock()
+            return
         }
         let limits = strictRetention ? retentionPolicy.snapshot : nil
         let cap = strictRetention
@@ -304,7 +470,7 @@ final class PacketRingBuffer: @unchecked Sendable {
     }
 
     var retainedWindowSeconds: Double? {
-        guard oldestKeyframePts != nil else { return nil }
+        guard !isStandbyMode, oldestKeyframePts != nil else { return nil }
         if let limits = retentionPolicy.snapshot { return limits.windowSeconds }
         return windowSeconds
     }
@@ -374,6 +540,15 @@ final class PacketRingBuffer: @unchecked Sendable {
             return nil
         }
         let entry = entries[idx]
+        if let mem = memoryPayloads[seq] {
+            lock.unlock()
+            return Packet(pts: entry.pts, isKeyframe: entry.isKeyframe, isVideo: entry.isVideo, bytes: mem,
+                          streamIndex: Int32(entry.stream))
+        }
+        guard entry.chunk != Self.memoryChunkID else {
+            lock.unlock()
+            return nil
+        }
         let cached = cachedReadHandleLocked(entry.chunk)
         lock.unlock()
         guard let handle = cached ?? openReadHandle(entry.chunk),
@@ -415,7 +590,13 @@ final class PacketRingBuffer: @unchecked Sendable {
     func firstKeyframeSeq() -> Int? {
         lock.lock()
         defer { lock.unlock() }
-        return keyframeHead < keyframeSeqs.count ? keyframeSeqs[keyframeHead] : nil
+        guard !memoryOnly else { return nil }
+        var k = keyframeHead
+        while k < keyframeSeqs.count {
+            if keyframeSeqs[k] >= retentionFloorSeq { return keyframeSeqs[k] }
+            k += 1
+        }
+        return nil
     }
 
     // MARK: - Still runs (#544)
@@ -525,10 +706,16 @@ final class PacketRingBuffer: @unchecked Sendable {
     var oldestKeyframePts: Double? {
         lock.lock()
         defer { lock.unlock() }
-        guard keyframeHead < keyframeSeqs.count, let idx = indexLocked(keyframeSeqs[keyframeHead]) else {
-            return nil
+        guard !memoryOnly else { return nil }
+        var k = keyframeHead
+        while k < keyframeSeqs.count {
+            let seq = keyframeSeqs[k]
+            if seq >= retentionFloorSeq, let idx = indexLocked(seq) {
+                return entries[idx].pts
+            }
+            k += 1
         }
-        return entries[idx].pts
+        return nil
     }
 
     /// Bytes the retained chunk files occupy, including the evicted prefix of the oldest chunk.
@@ -564,10 +751,13 @@ final class PacketRingBuffer: @unchecked Sendable {
     }
 
     private func lastKeyframeIndexLocked(atOrBefore target: Double) -> Int? {
+        guard !memoryOnly else { return nil }
         var k = keyframeSeqs.count
         while k > keyframeHead {
             k -= 1
-            if let idx = indexLocked(keyframeSeqs[k]), entries[idx].pts <= target { return idx }
+            let seq = keyframeSeqs[k]
+            if seq < retentionFloorSeq { break }
+            if let idx = indexLocked(seq), entries[idx].pts <= target { return idx }
         }
         return nil
     }
@@ -710,7 +900,14 @@ final class PacketRingBuffer: @unchecked Sendable {
 
     private func dropEntriesLocked(upTo idx: Int) {
         guard idx > head else { return }
-        for entry in entries[head..<idx] { residentBytes -= Int(entry.length) }
+        let hadMem = !memoryPayloads.isEmpty
+        for offset in head..<idx {
+            let entry = entries[offset]
+            residentBytes -= Int(entry.length)
+            if hadMem {
+                memoryPayloads.removeValue(forKey: firstSeq + (offset - head))
+            }
+        }
         firstSeq += idx - head
         head = idx
         while keyframeHead < keyframeSeqs.count, keyframeSeqs[keyframeHead] < firstSeq { keyframeHead += 1 }
@@ -723,7 +920,12 @@ final class PacketRingBuffer: @unchecked Sendable {
         let headChunk = entries[head].chunk
         var k = keyframeHead
         while k < keyframeSeqs.count {
-            if let idx = indexLocked(keyframeSeqs[k]), entries[idx].chunk > headChunk { return idx }
+            if let idx = indexLocked(keyframeSeqs[k]) {
+                let c = entries[idx].chunk
+                if c != Self.memoryChunkID && (headChunk == Self.memoryChunkID || c > headChunk) {
+                    return idx
+                }
+            }
             k += 1
         }
         return nil
@@ -734,7 +936,10 @@ final class PacketRingBuffer: @unchecked Sendable {
         let headChunk = entries[head].chunk
         var i = head + 1
         while i < entries.count {
-            if entries[i].chunk > headChunk { return i }
+            let c = entries[i].chunk
+            if c != Self.memoryChunkID && (headChunk == Self.memoryChunkID || c > headChunk) {
+                return i
+            }
             i += 1
         }
         return nil
@@ -743,7 +948,18 @@ final class PacketRingBuffer: @unchecked Sendable {
     /// Chunks wholly before the oldest retained entry. The tail stays unless asked for, because the
     /// writer is still appending to it.
     private func releaseUnreferencedChunksLocked(includingTail: Bool) -> [URL] {
-        let floorChunk: UInt32? = head < entries.count ? entries[head].chunk : nil
+        var floorChunk: UInt32? = nil
+        if head < entries.count {
+            var i = head
+            while i < entries.count {
+                let c = entries[i].chunk
+                if c != Self.memoryChunkID {
+                    floorChunk = c
+                    break
+                }
+                i += 1
+            }
+        }
         var doomed: [URL] = []
         while let first = chunks.first,
               chunks.count > 1 || includingTail,

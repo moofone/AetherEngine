@@ -2507,11 +2507,12 @@ extension AetherEngine {
         let packetCacheStorage = loadedOptions.softwarePacketCacheStorage
         let dvrRetention = loadedOptions.softwareDVRRetention
         let liveDVRByteBudget = loadedOptions.liveDVRByteBudget
+        let standbyDVR = loadedOptions.liveStandbyDVR
         let handedOffDemuxer = unconsumedDemuxer
         unconsumedDemuxer = nil
         do {
             try await BlockingWork.detached(priority: .userInitiated) {
-                [host, handedOffDemuxer, url, sourceHTTPHeaders, openProfile, isLive, dvrWindowSeconds, networkPhaseSink] in
+                [host, handedOffDemuxer, url, sourceHTTPHeaders, openProfile, isLive, dvrWindowSeconds, standbyDVR, networkPhaseSink] in
                 let dem: Demuxer
                 if let pre = handedOffDemuxer {
                     dem = pre
@@ -2528,6 +2529,7 @@ extension AetherEngine {
                     dvrWindowSeconds: dvrWindowSeconds,
                     dvrRetention: dvrRetention,
                     liveDVRByteBudget: liveDVRByteBudget,
+                    standbyDVR: standbyDVR,
                     forwardBufferSegments: forwardBufferSegments,
                     packetCacheStorage: packetCacheStorage,
                     sessionCacheByteBudget: sessionCacheByteBudget

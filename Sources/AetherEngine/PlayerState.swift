@@ -953,10 +953,18 @@ public struct LoadOptions: Sendable, Equatable {
     /// the playhead while AVPlayer is still in its stall-avoidance wait.
     ///
     /// On `SoftwarePlaybackHost`, it shortens the pre-keyframe audio alignment drop wait to 0.45 s
-    /// (`SoftwareLiveJoinPolicy.directLiveFastJoinAlignmentWaitSeconds`, instead of 3 s) and
-    /// bypasses the cushion-only DVR ring when `liveEdgeCushionSeconds` is set without
-    /// `dvrWindowSeconds`. Ignored for VOD.
+    /// (`SoftwareLiveJoinPolicy.directLiveFastJoinAlignmentWaitSeconds`, instead of 3 s), bypasses
+    /// the cushion-only DVR ring when `liveEdgeCushionSeconds` is set without `dvrWindowSeconds`,
+    /// and skips the 0.3-1.5 s burst-settle and post-keyframe alignment waits when `dvrWindowSeconds`
+    /// or `liveStandbyDVR` is active. Ignored for VOD.
     public var liveFastJoin: Bool = false
+
+    /// Keeps a zero-disk in-memory packet ring on `SoftwarePlaybackHost` live sessions started
+    /// without `dvrWindowSeconds`, so `setSoftwareLiveRewind(windowSeconds:retention:byteBudget:)`
+    /// can hot-enable disk-backed DVR rewind without reconnecting the upstream stream (e.g. when
+    /// expanding a guide preview to fullscreen). Ignored when `isLive` is false or `dvrWindowSeconds`
+    /// is already set. Default `false`.
+    public var liveStandbyDVR: Bool = false
 
     /// Join a live HLS ingest at the oldest segment its playlist lists instead of near the live edge.
     /// Default `false` (AE#1090).
@@ -1479,6 +1487,7 @@ public struct LoadOptions: Sendable, Equatable {
         liveEdgeCushionSeconds: Double? = nil,
         liveJoinStartsImmediately: Bool = true,
         liveFastJoin: Bool = false,
+        liveStandbyDVR: Bool = false,
         liveJoinsAtPlaylistStart: Bool = false,
         clampsLiveResumeToWindow: Bool = true,
         nativeRemoteHLS: Bool = false,
@@ -1564,6 +1573,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.liveEdgeCushionSeconds = liveEdgeCushionSeconds
         self.liveJoinStartsImmediately = liveJoinStartsImmediately
         self.liveFastJoin = liveFastJoin
+        self.liveStandbyDVR = liveStandbyDVR
         self.liveJoinsAtPlaylistStart = liveJoinsAtPlaylistStart
         self.clampsLiveResumeToWindow = clampsLiveResumeToWindow
         self.nativeRemoteHLS = nativeRemoteHLS

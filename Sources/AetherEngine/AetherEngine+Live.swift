@@ -545,6 +545,30 @@ extension AetherEngine {
         guard isLive, isSessionReady, videoRoute == .software, let host = softwareHost else { return false }
         return host.setLiveDVRLimits(limits, availableBytes: availableCapacityBytes)
     }
+
+    /// Hot-enables or disables disk-backed live DVR rewind on an active software live session
+    /// without reconnecting the stream or restarting decoders. Requires `LoadOptions.liveStandbyDVR`
+    /// or an existing `dvrWindowSeconds` session; returns `false` on native/loopback or unready routes.
+    @discardableResult
+    public func setSoftwareLiveRewind(
+        windowSeconds: Double?,
+        retention: SoftwareDVRRetentionOptions? = nil,
+        byteBudget: Int? = nil
+    ) -> Bool {
+        guard isLive, isSessionReady, videoRoute == .software, let host = softwareHost else { return false }
+        let sanitized = windowSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let applied: Bool
+        if let window = sanitized {
+            applied = host.enableLiveDVR(windowSeconds: window, retention: retention, requestedBytes: byteBudget)
+        } else {
+            applied = host.disableLiveDVR()
+        }
+        guard applied else { return false }
+        setLoadedSoftwareLiveRewind(windowSeconds: sanitized, retention: retention, byteBudget: byteBudget)
+        publishLiveWindow(edgeSessionTime: liveWindow?.edgeTime ?? currentTime)
+        return true
+    }
+
     public var softwareLiveDVRBytes: Int64? { softwareHost?.liveDVRBytes.map(Int64.init) }
 
     /// Finite pinned playback payload that may exceed the optional retention allowance.
