@@ -319,7 +319,7 @@ final class SoftwarePlaybackHost {
     // MARK: - Internals
 
     private let renderer: SampleBufferRenderer
-    /// Swapped per codec at load(): SoftwareVideoDecoder for AV1 and unsupported hardware formats, HardwareVideoDecoder for HEVC/VP9. Protocol keeps the demux loop codec-agnostic.
+    /// Swapped per codec at load(): SoftwareVideoDecoder for AV1 and unsupported hardware formats, HardwareVideoDecoder for H.264/HEVC/VP9/AV1 DV. Protocol keeps the demux loop codec-agnostic.
     private var videoDecoder: any VideoDecodingPipeline
     private var audioDecoder: (any SoftwareAudioProducing)?
     /// What the object renderer is doing on this host; nil unless TrueHD Atmos or DTS:X is rendered.
@@ -633,12 +633,19 @@ final class SoftwarePlaybackHost {
     /// publishes no rewind window, so a seek stays refused as on any live-only session.
     nonisolated(unsafe) private var dvrRingHoldsCushionOnly = false
 
-    var liveDVRWindowSeconds: Double? { dvrRingHoldsCushionOnly ? nil : dvrRing?.retainedWindowSeconds }
-    var liveDVRResidentFloor: Double? {
-        guard !dvrRingHoldsCushionOnly, let pts = dvrRing?.oldestKeyframePts else { return nil }
+    /// Internal floor in session seconds of the oldest retained keyframe, used for eviction
+    /// recovery even when `dvrRingHoldsCushionOnly` hides the rewind window from callers.
+    private var internalDVRResidentFloor: Double? {
+        guard let pts = dvrRing?.oldestKeyframePts else { return nil }
         liveEdgeLock.lock(); defer { liveEdgeLock.unlock() }
         guard sessionStartPts.isFinite else { return nil }
         return max(0, pts - sessionStartPts)
+    }
+
+    var liveDVRWindowSeconds: Double? { dvrRingHoldsCushionOnly ? nil : dvrRing?.retainedWindowSeconds }
+    var liveDVRResidentFloor: Double? {
+        guard !dvrRingHoldsCushionOnly else { return nil }
+        return internalDVRResidentFloor
     }
 
     /// AE#560: the live recording sink, read on the demux thread for every source packet.
@@ -662,6 +669,8 @@ final class SoftwarePlaybackHost {
     nonisolated(unsafe) var liveDeliveryUnit: (@Sendable () -> Double?)?
     /// `LoadOptions.liveEdgeCushionSeconds`. Set by the engine before `load()`.
     nonisolated(unsafe) var liveEdgeCushionSeconds: Double?
+    /// `LoadOptions.liveFastJoin`. Set by the engine before `load()`.
+    nonisolated(unsafe) var liveFastJoin: Bool = false
 
     /// AE#813: how far behind the newest media this live session holds.
     nonisolated var liveHoldback: SoftwareLiveHoldback {
@@ -801,7 +810,7 @@ final class SoftwarePlaybackHost {
                   old < ring.seqBounds.first,
                   PausedFirstFrame.loopsMayRun(isPlaying: self.isPlaying,
                       pausedBeforeFirstFrame: self.pausedBeforeFirstFrame),
-                  let target = self.liveDVRResidentFloor else { return }
+                  let target = self.internalDVRResidentFloor else { return }
             EngineLog.emit("[SWHost] DVR eviction recovery: cursor=\(old) targetSession=\(target)",
                            category: .swPlayback)
             // Reuse the live seek's decoder/renderer/audio flush, look-ahead reset and
@@ -1298,8 +1307,20 @@ final class SoftwarePlaybackHost {
     func selectVideoDecoder(
         codecID: AVCodecID,
         canHardwareDecode: Bool,
-        dvProfile: Int?
+        dvProfile: Int?,
+        stereo3DType: AVStereo3DType? = nil
     ) -> any VideoDecodingPipeline {
+        if codecID == AV_CODEC_ID_H264 {
+            if canHardwareDecode,
+               !deinterlaceConfig.inverseTelecine,
+               !VideoRoutingPolicy.routesSoftwareForMultiviewCarriage(
+                   codecID: codecID,
+                   stereo3DType: stereo3DType
+               ) {
+                return HardwareVideoDecoder()
+            }
+            return SoftwareVideoDecoder()
+        }
         if codecID == AV_CODEC_ID_VP9 && canHardwareDecode {
             return HardwareVideoDecoder()
         }
@@ -1431,9 +1452,10 @@ final class SoftwarePlaybackHost {
         if isLive, let window = dvrWindowSeconds {
             _ = prepareLiveDVR(windowSeconds: window, retention: dvrRetention,
                                requestedBytes: liveDVRByteBudget)
-        } else if isLive, let cushion = LiveEdgePolicy.edgeCushion(liveEdgeCushionSeconds) {
+        } else if isLive, !liveFastJoin, let cushion = LiveEdgePolicy.edgeCushion(liveEdgeCushionSeconds) {
             // The plain live feeder plays packets as the demuxer reads them, so there is nothing to
-            // play behind. A ring as deep as the loopback's cushion window gives the join one.
+            // play behind. A ring as deep as the loopback's cushion window gives the join one, unless
+            // liveFastJoin is active (which uses DirectLiveAudioReadAhead + dynamic stall escalation).
             dvrRingHoldsCushionOnly = prepareLiveDVR(
                 windowSeconds: cushion + LiveWindowSizing.edgeCushionWindowMarginSeconds, retention: nil) != nil
         }
@@ -1487,15 +1509,26 @@ final class SoftwarePlaybackHost {
             guard !stopRequested else { return }
         }
 
-        // VP9 tries a hardware session with a software fallback at open. HEVC uses VideoToolbox
-        // only when the probe proves that this exact format opens a hardware session;
-        // everything else -> libavcodec. Replace wholesale to prevent state bleed. #2: HardwareVideoDecoder
-        // requires a HW decoder and has no software fallback, so an HEVC Rext stream on hardware without a
-        // HW decoder must go to libavcodec. AE#461: so must every format the probe cannot classify (in-band
-        // parameter sets, Annex-B extradata), which the routing gate reads as "keep native" but which
-        // HardwareVideoDecoder, building from the hvcC alone, can never open.
+        // VP9 and progressive 8-bit 4:2:0 H.264 try a hardware session with a software fallback at open
+        // (and runtime software fallback for lazy in-band Annex-B H.264 open failures). Interlaced H.264
+        // (#150), 3D MVC H.264 (#435), and inverse-telecine H.264 (#853) stay on SoftwareVideoDecoder.
+        // HEVC uses VideoToolbox only when the probe proves that this exact format opens a hardware
+        // session; everything else -> libavcodec. Replace wholesale to prevent state bleed. #2:
+        // HardwareVideoDecoder requires a HW decoder and has no software fallback for HEVC, so an HEVC
+        // Rext stream on hardware without a HW decoder must go to libavcodec. AE#461: so must every
+        // HEVC format the probe cannot classify (in-band parameter sets, Annex-B extradata), which the
+        // routing gate reads as "keep native" but which HardwareVideoDecoder, building from the hvcC
+        // alone, can never open.
+        let streamStereo3DType = AetherEngine.stereo3DType(stream: vStream)
         if let codecpar = vStream.pointee.codecpar,
            codecpar.pointee.codec_id == AV_CODEC_ID_VP9
+            || (codecpar.pointee.codec_id == AV_CODEC_ID_H264
+                && !deinterlaceConfig.inverseTelecine
+                && !VideoRoutingPolicy.routesSoftwareForMultiviewCarriage(
+                    codecID: codecpar.pointee.codec_id,
+                    stereo3DType: streamStereo3DType
+                )
+                && VideoToolboxVideoFormat.h264SupportsHardware(codecpar: UnsafePointer(codecpar)))
             || (codecpar.pointee.codec_id == AV_CODEC_ID_HEVC
                 && VTCapabilityProbe.hardwareDecodeVerdict(codecpar: codecpar).opensHardwareDecoder) {
             videoDecoder.close()
@@ -1503,7 +1536,8 @@ final class SoftwarePlaybackHost {
             let chosen = selectVideoDecoder(
                 codecID: codecpar.pointee.codec_id,
                 canHardwareDecode: true,
-                dvProfile: dvProfile
+                dvProfile: dvProfile,
+                stereo3DType: streamStereo3DType
             )
             videoDecoder = chosen
             #if DualLayerDolbyVision
@@ -1649,7 +1683,8 @@ final class SoftwarePlaybackHost {
         let onFrame = upscaledFrameHandler(baseOnFrame, decoder: videoDecoder, frameRate: stagedFrameRate)
         Self.prepareForPlayback(videoDecoder)
 
-        if vStream.pointee.codecpar?.pointee.codec_id == AV_CODEC_ID_VP9 {
+        let codecIDForFallback = vStream.pointee.codecpar?.pointee.codec_id
+        if codecIDForFallback == AV_CODEC_ID_VP9 || codecIDForFallback == AV_CODEC_ID_H264 {
             let opened = try VideoDecoderOpener.openPreferredOrFallback(
                 preferred: videoDecoder,
                 makeFallback: {
@@ -1663,7 +1698,8 @@ final class SoftwarePlaybackHost {
             renderer.setReorderDepth(SampleBufferRenderer.reorderDepth(
                 forHardwareDecoder: videoDecoder is HardwareVideoDecoder))
             if let reason = opened.preferredFailureDescription {
-                EngineLog.emit("[SWHost] VP9 hardware open failed; using libavcodec: \(reason)",
+                let name = codecIDForFallback == AV_CODEC_ID_H264 ? "H.264" : "VP9"
+                EngineLog.emit("[SWHost] \(name) hardware open failed; using libavcodec: \(reason)",
                                category: .swPlayback)
             }
         } else {
@@ -1685,6 +1721,28 @@ final class SoftwarePlaybackHost {
         }
         videoDecoder.onA53Captions = { [weak self] triplets, pts in
             self?.onA53Captions?(triplets, pts)
+        }
+        if let hw = videoDecoder as? HardwareVideoDecoder {
+            let capturedDeinterlace = deinterlaceConfig
+            hw.softwareFallbackFactory = {
+                let decoder = SoftwareVideoDecoder()
+                decoder.deinterlaceConfig = capturedDeinterlace
+                return decoder
+            }
+            hw.onFallbackToSoftware = { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.stopRequested else { return }
+                    self.renderer.setReorderDepth(SampleBufferRenderer.reorderDepth(forHardwareDecoder: false))
+                }
+            }
+            hw.onFatalDecodeError = { [weak self] error in
+                Task { @MainActor [weak self] in
+                    guard let self, SoftwareReadAdmission.admitsSessionFailure(stopRequested: self.stopRequested) else { return }
+                    self.failure = PlaybackErrorInfo(
+                        kind: .softwarePipelineFailed,
+                        message: "Playback error: \(error.localizedDescription)")
+                }
+            }
         }
 
         if resolvedAudioIdx >= 0, let aStream = dem.stream(at: resolvedAudioIdx),
@@ -3062,12 +3120,35 @@ final class SoftwarePlaybackHost {
         return false
     }
 
+    struct DetachedTeardown: @unchecked Sendable {
+        let demuxer: Demuxer?
+        let audioOutput: AudioOutput?
+        let videoLayerDetachTask: Task<Void, Never>?
+
+        func finishInBackground() {
+            if let demuxer {
+                BlockingWork.detached { demuxer.close() }
+            }
+            if let audioOutput {
+                let detach = videoLayerDetachTask
+                BlockingWork.detached {
+                    await detach?.value
+                    audioOutput.stop()
+                }
+            }
+        }
+    }
+
     func stop() {
         let held = stopDetachingDemuxer()
         held?.close()
     }
 
     func stopDetachingDemuxer() -> Demuxer? {
+        stopDetachingTeardown(detachAudioStop: false).demuxer
+    }
+
+    func stopDetachingTeardown(detachAudioStop: Bool) -> DetachedTeardown {
         demuxer?.markClosed()
         stopRequested = true
         pausedBeforeFirstFrame = false
@@ -3105,9 +3186,17 @@ final class SoftwarePlaybackHost {
         newestSourcePts = .nan
         liveEdgeLock.unlock()
 
+        var detachedAudioOutput: AudioOutput?
+        var detachTask: Task<Void, Never>?
         if let aOut = audioOutput {
-            aOut.stop()
-            aOut.detachVideoLayer(renderer.displayLayer)
+            if detachAudioStop {
+                aOut.silenceAndDisableForTeardown()
+                detachTask = aOut.detachVideoLayer(renderer.displayLayer)
+                detachedAudioOutput = aOut
+            } else {
+                aOut.stop()
+                _ = aOut.detachVideoLayer(renderer.displayLayer)
+            }
         }
         audioOutput = nil
         audioDecoder?.close()
@@ -3122,7 +3211,11 @@ final class SoftwarePlaybackHost {
         // #315: the session's picture goes with the session. `flush()` above already removed it.
         disarmReadyForDisplayObserver()
         isVideoReadyForDisplay = false
-        return heldDemuxer
+        return DetachedTeardown(
+            demuxer: heldDemuxer,
+            audioOutput: detachedAudioOutput,
+            videoLayerDetachTask: detachTask
+        )
     }
 
     /// #660: held here, not only on the output, because the engine sets it before `load()` builds one.
@@ -3413,11 +3506,13 @@ final class SoftwarePlaybackHost {
                 category: .swPlayback)
         }
         let readAhead = directLiveSource?.packets ?? vodPacketReadAhead
+        let fastJoin = liveFastJoin
         demuxQueue.async {
             Self.runDemuxLoop(
                 demuxer: dem,
                 readAhead: readAhead,
                 directLiveSource: directLiveSource,
+                liveFastJoin: fastJoin,
                 videoDecoder: vDec,
                 framePipeline: frames,
                 videoStreamIndex: vIdx,
@@ -4151,6 +4246,7 @@ final class SoftwarePlaybackHost {
         demuxer: Demuxer,
         readAhead: SoftwarePacketReadAhead?,
         directLiveSource: DirectLiveAudioReadAhead?,
+        liveFastJoin: Bool = false,
         videoDecoder: any VideoDecodingPipeline,
         framePipeline: PipelinedFrameStage?,
         videoStreamIndex: Int32,
@@ -4280,6 +4376,32 @@ final class SoftwarePlaybackHost {
         var terminalGeneration = SoftwareTerminalGeneration()
         var lastEnqueuedAudioPtsSec = Double.nan
         var rebuffering = false
+        // Ringless live startup may briefly drain its post-probe burst before the next TCP chunk
+        // lands. Allow one fast 0.5 s resume before steady lead is established; subsequent stalls
+        // escalate progressively (2 -> 4 -> 6 -> 8 s) to absorb periodic jitter.
+        var directLiveSteadyLeadReached = false
+        var directLiveStallCount = 0
+        func effectiveDirectLiveResumeLead() -> Double {
+            AudioLookaheadPolicy.directLiveResumeLeadSeconds(
+                steadyLeadReached: directLiveSteadyLeadReached,
+                stallCount: directLiveStallCount
+            )
+        }
+        func effectiveTargetAudioLead() -> Double {
+            guard directLiveSource != nil else { return targetAudioLead }
+            return AudioLookaheadPolicy.directLiveTargetAudioLeadSeconds(
+                baseTargetSeconds: targetAudioLead,
+                resumeLeadSeconds: effectiveDirectLiveResumeLead()
+            )
+        }
+        func effectiveParkedVideoCap() -> Int {
+            guard directLiveSource != nil else { return parkedVideoCap }
+            return AudioLookaheadPolicy.directLiveParkedVideoCap(
+                baseCap: parkedVideoCap,
+                targetLeadSeconds: effectiveTargetAudioLead(),
+                frameRate: videoFrameRate
+            )
+        }
         // The pause/rebuffer arm stays off until the source has proven it can deliver a real
         // lead once, or that it cannot keep up at all (AE#1025): an exactly-realtime origin whose
         // lead never leaves the start offset must not eat a rebuffer pause at every session start.
@@ -4454,10 +4576,10 @@ final class SoftwarePlaybackHost {
                 case .readGate:
                     if let directLiveSource, parkedVideoBytes >= directLiveSource.parkedByteLimit { return true }
                     return Self.shouldHoldDemuxRead(
-                        parkedCount: parkedVideo.count, parkedCap: parkedVideoCap,
+                        parkedCount: parkedVideo.count, parkedCap: effectiveParkedVideoCap(),
                         clockArmed: clockArmed(), lastAudioPts: lastEnqueuedAudioPtsSec,
                         clockSeconds: audioLookaheadClock,
-                        targetLeadSeconds: targetAudioLead)
+                        targetLeadSeconds: effectiveTargetAudioLead())
                 case .packetCapacity(let bytes):
                     return directLiveSource.map {
                         Self.shouldWaitForLivePacketCapacity(
@@ -4494,7 +4616,7 @@ final class SoftwarePlaybackHost {
                     let wait = Self.parkedRendererWaitSeconds(
                         clockArmed: clockArmed(), lastAudioPts: lastEnqueuedAudioPtsSec,
                         clockSeconds: audioLookaheadClock, rate: currentRate(),
-                        targetLeadSeconds: targetAudioLead)
+                        targetLeadSeconds: effectiveTargetAudioLead())
                     condition.lock()
                     autoreleasepool {
                         _ = condition.wait(until: Date(timeIntervalSinceNow: wait))
@@ -4517,11 +4639,16 @@ final class SoftwarePlaybackHost {
             if let directLiveSource {
                 // AE#1121: this route has a queue to read dryness off, so it needs no pause arm.
                 guard isPlaying() || rebuffering else { return }
+                if !directLiveSteadyLeadReached && lead >= AudioLookaheadPolicy.rebufferResumeLeadSeconds {
+                    directLiveSteadyLeadReached = true
+                }
+                let resumeLead = effectiveDirectLiveResumeLead()
                 action = AudioLookaheadPolicy.directLiveClockAction(
                     rebuffering: rebuffering,
                     clockRunning: aOut.rate != 0,
                     lastFedAudioPTS: lastEnqueuedAudioPtsSec,
                     clockSeconds: audioLookaheadClock,
+                    resumeLeadSeconds: resumeLead,
                     sourceDry: { directLiveSource.packets.queuedPacketCount == 0 })
             } else {
                 pauseArmOpen = AudioLookaheadPolicy.pauseArmOpens(wasOpen: pauseArmOpen, lead: lead)
@@ -4538,17 +4665,29 @@ final class SoftwarePlaybackHost {
             }
             switch action {
             case .pauseForRebuffer:
+                let wasRebuffering = rebuffering
                 rebuffering = true
+                if directLiveSource != nil && !wasRebuffering && directLiveSteadyLeadReached {
+                    directLiveStallCount += 1
+                }
                 // Clock first, flag second, as in the DVR feeder: the flag hops to the main actor.
                 aOut.pause()
                 noteRebuffering(true)
+                let resumeNote: String
+                if directLiveSource != nil {
+                    let phaseLabel = directLiveStallCount == 0 ? "startup" : "stall #\(directLiveStallCount)"
+                    resumeNote = " (\(phaseLabel), target=\(String(format: "%.1f", effectiveDirectLiveResumeLead()))s)"
+                } else {
+                    resumeNote = ""
+                }
                 EngineLog.emit(
                     "[SWHost] audio lead exhausted (\(String(format: "%.2f", lead))s); "
-                    + "pausing clock for rebuffer",
+                    + "pausing clock for rebuffer\(resumeNote)",
                     category: .swPlayback
                 )
             case .resume:
                 rebuffering = false
+                if directLiveSource != nil { directLiveSteadyLeadReached = true }
                 aOut.setRate(currentRate())
                 noteRebuffering(false)
                 EngineLog.emit(
@@ -4637,10 +4776,10 @@ final class SoftwarePlaybackHost {
                     // video fit in 256 packets" and moves with frame rate.
                     if (directLiveSource.map { parkedVideoBytes >= $0.parkedByteLimit } ?? false)
                         || Self.shouldHoldDemuxRead(
-                        parkedCount: parkedVideo.count, parkedCap: parkedVideoCap,
+                        parkedCount: parkedVideo.count, parkedCap: effectiveParkedVideoCap(),
                         clockArmed: clockArmed(), lastAudioPts: lastEnqueuedAudioPtsSec,
                         clockSeconds: audioLookaheadClock,
-                        targetLeadSeconds: targetAudioLead) {
+                        targetLeadSeconds: effectiveTargetAudioLead()) {
                         waitForRenderer(.readGate)
                         return true
                     }
@@ -4863,9 +5002,13 @@ final class SoftwarePlaybackHost {
                         liveJoinDropStartedAt = now
                         liveJoinFirstDroppedPts = pts
                     }
+                    let maxAlignmentWait = directLiveSource != nil && liveFastJoin
+                        ? SoftwareLiveJoinPolicy.directLiveFastJoinAlignmentWaitSeconds
+                        : SoftwareLiveJoinPolicy.maximumAlignmentWaitSeconds
                     if SoftwareLiveJoinPolicy.dropsAudioBeforeFirstKeyframe(
                         waited: now - (liveJoinDropStartedAt ?? now),
-                        droppedSpanSeconds: pts - liveJoinFirstDroppedPts) {
+                        droppedSpanSeconds: pts - liveJoinFirstDroppedPts,
+                        maxWaitSeconds: maxAlignmentWait) {
                         liveJoinDroppedPackets += 1
                         av_packet_unref(packet)
                         av_packet_free_safe(packet)

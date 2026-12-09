@@ -223,6 +223,29 @@ struct ForwardPacketReadTests {
         #expect(try result.get() == expected)
     }
 
+    /// DirectLiveAudioReadAhead allows compressed packet bursts to grow past 4 s / 4 MiB.
+    @Test
+    func test_directLiveReadAhead_growsForwardReservoirPastFourSeconds() throws {
+        let demuxer = Demuxer()
+        defer { demuxer.close() }
+        try demuxer.open(
+            reader: ProbeRecordingReader(data: LongGOPTransportStreamFixture.data()),
+            formatHint: "mpegts",
+            isLive: true
+        )
+        let source = try DirectLiveAudioReadAhead(
+            demuxer: demuxer,
+            videoIndex: demuxer.videoStreamIndex,
+            audioIndex: demuxer.audioStreamIndex
+        )
+        defer { source.close() }
+        let status = try #require(source.packets.readAheadStatus)
+        #expect(status.targetSeconds == AudioLookaheadPolicy.directLivePacketReadAheadSeconds)
+        #expect(status.targetSeconds > AudioLookaheadPolicy.targetLeadSeconds)
+        #expect(status.byteBudget == 24 << 20)
+        #expect(source.parkedByteLimit == 16 << 20)
+    }
+
     /// A valid packet larger than the forward window remains deliverable and parks further reads.
     @Test
     func test_forwardSource_oversizedPacketDeliversAndConsumptionResumes() async throws {

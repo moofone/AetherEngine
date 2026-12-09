@@ -35,7 +35,7 @@ The software path decodes in the engine and renders through sample-buffer layers
 - **Video:** decoders that output `CVPixelBuffer`s.
   - dav1d for AV1.
   - VideoToolbox with a libavcodec fallback for VP9.
-  - `HardwareVideoDecoder` (VideoToolbox) for HEVC and AV1 Dolby Vision.
+  - `HardwareVideoDecoder` (VideoToolbox) for progressive 8-bit 4:2:0 H.264 (with Annex-B conversion and runtime software fallback), HEVC, and AV1 Dolby Vision.
   - `DualLayerVideoDecoder` for Dolby Vision FEL.
   - FFmpeg's native decoder for VP8 / MPEG-4 Part 2 / MPEG-2 / VC-1 and the rest.
 - **Audio:** an audio producer (`SoftwareAudioProducing`, the component that turns the audio track into `CMSampleBuffer`s). It does one of three things: libavcodec PCM decode, pass E-AC-3 JOC through compressed, or render an APAC / PCM object-audio bed for TrueHD Atmos and DTS:X (`SoftwareAtmosRoute`).
@@ -124,6 +124,13 @@ The software host first tries a hardware-only VideoToolbox session for VP9 profi
 - Before that replacement it checks the feed epoch (a counter that every decoder flush advances, and every seek flushes) under the session lock. So a packet from before a seek cannot discard the current reference pictures.
 
 Playback stays on the software presentation route, because AVPlayer's HLS path does not accept VP9. HEVC hardware probing, Dolby Vision selection and HDR10+ delivery work as before.
+
+### H.264 hardware decode
+
+Progressive 8-bit 4:2:0 H.264 routed to the software host (for example live MPEG-TS or forced software playback) uses `HardwareVideoDecoder` with `SoftwareVideoDecoder` as its fallback. Interlaced H.264 (including `#150` `AV_FIELD_UNKNOWN` with SPS `frame_mbs_only_flag == 0`), 3D MVC (`#435` `AV_STEREO3D_FRAMESEQUENCE` or Multiview/Stereo High profiles), High 10 / 4:2:2 / 4:4:4, and inverse-telecine streams (`#853`) stay on `SoftwareVideoDecoder`.
+
+- `VideoToolboxVideoFormat` converts Annex-B packets to 4-byte length-prefixed AVCC, tracks active SPS/PPS sets keyed by ID (`sps_id` / `pps_id`) across multi-parameter-set and split SPS/PPS packets, and synthesizes `avcC` records.
+- `HardwareVideoDecoder` refreshes pixel-aspect and colorimetry metadata on mid-stream SPS changes, extracts and reorders H.264 A53 (`GA94`) SEI closed captions into presentation order, and falls back to `SoftwareVideoDecoder` at runtime if a lazy in-band Annex-B open fails or reveals an interlaced/unsupported SPS.
 
 ### VideoToolbox output metadata
 
@@ -601,13 +608,13 @@ Ordinary live software playback with audio uses `DirectLiveAudioReadAhead` on th
 - Video decoding yields between packets, so it cannot drain a whole parked batch before available audio gets a turn.
 - The audio lead target is a ceiling, not a prefill required before start.
 
-**Rebuffer on a dry source (AE#1121).** When the forward FIFO is empty and the audio lead falls under `underrunPauseLeadSeconds` (0.15 s), the loop pauses the clock and publishes `isRebuffering`. It resumes at `rebufferResumeLeadSeconds` (2 s). This is the DVR feeder's [edge rebuffer](#live-audio-look-ahead-and-edge-rebuffer) rule, with the empty FIFO standing in for the dry ring (`AudioLookaheadPolicy.directLiveClockAction`).
+**Rebuffer on a dry source (AE#1121).** When the forward FIFO is empty and the audio lead falls under `underrunPauseLeadSeconds` (0.15 s), the loop pauses the clock and publishes `isRebuffering`. Before steady lead (`rebufferResumeLeadSeconds`, 2 s) is reached it resumes early at `startupRebufferResumeLeadSeconds` (0.5 s); once steady lead is established, repeated underruns step the resume target up progressively (`2 -> 4 -> 6 -> 8 s`, `directLiveResumeLeadSeconds`, with matching demux read-gate headroom `directLiveTargetAudioLeadSeconds` and `directLiveParkedVideoCap`) so periodic jitter stops causing repeated stalls. This extends the DVR feeder's [edge rebuffer](#live-audio-look-ahead-and-edge-rebuffer) rule, with the empty FIFO standing in for the dry ring (`AudioLookaheadPolicy.directLiveClockAction`).
 
 - Without it, a source slower than real time let the clock run past every sample it had. Sound stopped, every late frame was dropped, and the phase stayed `.playing` until the host reloaded. Measured with `aetherctl play --live --sw` on a paced 1080p25 TS origin, a 6 s stall left audio and video 3.5 s behind the clock for the rest of the session, and an origin at 80 % speed lost 0.2 s per second without end. With the rule the stall costs one rebuffer, the 80 % origin one rebuffer every 10 s, and neither drops a frame.
 - Unlike the VOD loop there is no pause arm. A queue to read dryness off already separates a dry source from decode lag, and the live join starts with about 2.5 s of lead, so a source that delivers in exactly real time never comes near 0.15 s.
 - The consumer is the only thread that can pause the clock. While the clock runs, its wait on an empty source ends where the clock would reach the underrun point (`directLiveSourceWaitSeconds`), so a full stall is caught too. While the clock stands (paused, held for the rebuffer, not armed yet) the wait has no limit, so an empty source still does not poll. Background audio never takes the pause (it paces on its own renderer), so it sleeps the same way.
 - A host `play()` or `setRate` during the hold starts the clock while the hold is still on. Such a running clock is judged by the underrun rule again, so a source that is still dry pauses it once more.
-- A resume can come before 2 s of lead. A paused clock takes no video, so parked video fills its 4 MiB budget, and the loop lifts the hold rather than wait on a renderer that only a running clock drains. At high bitrates (around 20 Mbit/s) that budget holds about 1.5 s.
+- A resume can come before the target lead if parked video hits its budget (16 MiB) and lifts the hold rather than deadlocking a paused clock. The forward store allows up to 24 MiB / 16 s (`directLivePacketReadAheadSeconds`) so bursts grow the compressed cushion dynamically instead of parking at 4 s.
 - At the end of a finite source the loop lifts the hold and waits for the parked video to drain. While playing it stops waiting once the whole tail lies behind the clock, frees it and ends (`SoftwareEndOfMediaClock.parkedTailIsBehindClock`). Such a tail is late to the last frame, and a clock that did not start again (seen on a CI runner) never takes a late frame. A tail still partly ahead of the clock is waited for, and so is a paused session. The VOD loop keeps waiting, so a slow decoder still hands its late tail over.
 - A clock that armed off video because the audio never produced a buffer (#337) has no lead to lose and never pauses.
 - There is no catch-up after the resume. A session that stalled plays behind the edge by the length of the stall, until a source reconnect lands at the edge again through the timeline fold.
