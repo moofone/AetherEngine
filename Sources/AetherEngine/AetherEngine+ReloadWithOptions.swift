@@ -91,26 +91,7 @@ extension AetherEngine {
         // that cannot serve this source. `load` catches both such sources, but only after the
         // routing decision, which on a correction is after the teardown; decide it here instead so
         // a refused correction still costs nothing (rule 2 above).
-        if let refusal = SessionOptionCorrection.decodePathRefusal(
-            routedSoftware: playbackBackend == .software,
-            preferred: proposed.preferredDecodePath,
-            codecID: lastDetectedVideoCodec,
-            // AE#532: what the source is, not what its record claimed. A Profile 5 record the RPU
-            // corrected is representable in software, so a flip to it is not refused.
-            dvProfile: DolbyVisionRecordAudit.correctedProfile(
-                record: sourceDVProfile, rpu: sourceDolbyVisionRPUProfile) ?? sourceDVProfile,
-            dvBLCompatID: sourceDVBLCompatID,
-            // The proposal's handling against the loaded source's base layer: a correction that turns
-            // the base layer on and moves to software in one step is honoured, one that keeps the
-            // Dolby Vision on a Profile 5 record is refused as before.
-            presentsDolbyVisionBaseLayer: VideoRoutingPolicy.requestsDolbyVisionBaseLayer(
-                handling: resolvedDolbyVisionHandling(proposed.dolbyVisionHandling, foldsFEL: proposed.foldsDolbyVisionFEL), codecID: lastDetectedVideoCodec,
-                dvProfile: DolbyVisionRecordAudit.correctedProfile(
-                    record: sourceDVProfile, rpu: sourceDolbyVisionRPUProfile) ?? sourceDVProfile
-            ) && sourceDolbyVisionBaseLayerPresentable,
-            isLive: loadedOptions.isLive,
-            hasCompanionAudioReader: (customReader as? LiveIngestSourceInfo)?.companionAudioReader != nil
-        ) {
+        if let refusal = decodePathRefusal(for: proposed) {
             EngineLog.emit(
                 "[AetherEngine] #461: decode-path correction refused, the software path cannot serve "
                 + "this session: \(refusal.rawValue)",
@@ -260,6 +241,21 @@ extension AetherEngine {
             applied: applied, sessionOwned: sessionOwned + loadDecided, rebuilt: true)
     }
 
+    func decodePathRefusal(for proposed: LoadOptions) -> SessionReloadRefusal? {
+        let profile = DolbyVisionRecordAudit.correctedProfile(
+            record: sourceDVProfile, rpu: sourceDolbyVisionRPUProfile) ?? sourceDVProfile
+        return SessionOptionCorrection.decodePathRefusal(
+            routedSoftware: playbackBackend == .software, preferred: proposed.preferredDecodePath,
+            codecID: lastDetectedVideoCodec, dvProfile: profile, dvBLCompatID: sourceDVBLCompatID,
+            presentsDolbyVisionBaseLayer: VideoRoutingPolicy.requestsDolbyVisionBaseLayer(
+                handling: resolvedDolbyVisionHandling(proposed.dolbyVisionHandling, foldsFEL: proposed.foldsDolbyVisionFEL),
+                codecID: lastDetectedVideoCodec, dvProfile: profile
+            ) && sourceDolbyVisionBaseLayerPresentable,
+            isLive: loadedOptions.isLive,
+            hasCompanionAudioReader: (customReader as? LiveIngestSourceInfo)?.companionAudioReader != nil
+        )
+    }
+
     /// Why `reloadAtCurrentPosition` would rebuild nothing for this session, or nil when it can
     /// rebuild it (#460).
     ///
@@ -382,6 +378,7 @@ enum SessionOptionCorrection {
         "sequentialOrigin",
         "heldSourceConnection",
         "sharedOutputRole",
+        "timelineOrigin",
     ]
 
     /// The fields a running SESSION owns, which a correction may name and the rebuild then decides
@@ -439,6 +436,10 @@ enum SessionOptionCorrection {
         // Playing); a rebuild cannot hand them over or give them back.
         if proposed.sharedOutputRole != current.sharedOutputRole {
             refused.append("sharedOutputRole")
+        }
+        // The gap prefix is written into the playlists the session was opened on.
+        if proposed.effectiveTimelineOrigin != current.effectiveTimelineOrigin {
+            refused.append("timelineOrigin")
         }
         return refused
     }
@@ -530,7 +531,9 @@ enum SessionOptionCorrection {
             || (proposed.upscalesFullHDVideo && !current.upscalesFullHDVideo)
         let switchesScaler = current.upscalesLowResolutionVideo && proposed.upscalesLowResolutionVideo
             && current.upscaleScaler != proposed.upscaleScaler
-        guard turnsOn || switchesScaler else { return nil }
+        let liftsLimit = current.limitsUpscalingTo720p && !proposed.limitsUpscalingTo720p
+            && (proposed.upscalesLowResolutionVideo || proposed.upscalesFullHDVideo)
+        guard turnsOn || switchesScaler || liftsLimit else { return nil }
         return .upscaleRouteNeedsFreshLoad
     }
 
@@ -585,13 +588,13 @@ enum SessionOptionCorrection {
     static let knownFields: [String] = [
         "sourceDiagnosticsContext",
         "omitCriteriaColorExtensions", "suppressDisplayCriteria", "displayCriteriaOwner", "httpHeaders", "nativeVideoFrameDiagnostics", "nativeVideoFrameRecovery", "hostRetriesExhaustedLiveReplay",
-        "keepDvh1TagWithoutDV", "forceDolbyVisionOnNonDVDisplay", "preferHDR10PlusOverForcedDolbyVision", "dolbyVisionHandling", "untaggedVideoColor", "preferDualLayerDolbyVision", "dualLayerRoute", "foldsDolbyVisionFEL", "upscalesLowResolutionVideo", "upscaleScaler", "upscalesFullHDVideo", "videoProcessing", "matchContentEnabled",
+        "keepDvh1TagWithoutDV", "forceDolbyVisionOnNonDVDisplay", "preferHDR10PlusOverForcedDolbyVision", "dolbyVisionHandling", "untaggedVideoColor", "preferDualLayerDolbyVision", "dualLayerRoute", "foldsDolbyVisionFEL", "upscalesLowResolutionVideo", "upscaleScaler", "upscalesFullHDVideo", "limitsUpscalingTo720p", "videoProcessing", "matchContentEnabled",
         "panelIsInHDRMode", "attemptsHDRMasterOnUnprovenPanel", "panelPresentsDolbyVision",
         "audioBridgeMode", "objectAudioRendering", "rendersDTSXObjectAudio", "stereoPresentation", "isLive", "audioOnly",
         "dvrWindowSeconds",
         "softwareDVRRetention", "liveDVRByteBudget",
         "liveBlockingReload", "liveJoinProfile", "sourceOpenPolicy", "liveStartupGraceSeconds", "liveStartupSingleSegmentMinimumSeconds", "liveEdgeCushionSeconds", "liveJoinStartsImmediately", "liveFastJoin", "liveJoinsAtPlaylistStart",
-        "clampsLiveResumeToWindow", "nativeRemoteHLS", "nativeRemoteHLSIngestFallback", "nativeRemoteHLSReadinessBudgetSeconds",
+        "clampsLiveResumeToWindow", "nativeRemoteHLS", "nativeRemoteHLSIngestFallback", "nativeRemoteHLSReadinessBudgetSeconds", "timelineOrigin",
         "preserveASSMarkup", "prepareNativeSubtitles", "recognizesBitmapSubtitleText", "eagerNativeSubtitleReaders", "nativeAudioTrackMenu", "serveIFramePlaylist", "generatesBackgroundScrubPreviews", "confirmAtmos",
         "nativeSubtitlePreferredLanguages", "sequentialOrigin", "maxConcurrentSourceRequests", "heldSourceConnection",
         "declaredDurationSeconds", "probesize", "maxAnalyzeDuration", "skipsContainerAttachments", "readsContainerAttachmentsAtOpen", "preferredAudioLanguages",

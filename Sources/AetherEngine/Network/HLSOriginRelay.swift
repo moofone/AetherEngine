@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 /// AE#495: fetches a remote origin on the engine's behalf and sends every URI a playlist
 /// names back through the local server it is mounted on.
@@ -73,6 +74,10 @@ final class HLSOriginRelay: @unchecked Sendable {
     /// and a lazy var raced by two of them can build two sessions where only one is ever
     /// invalidated.
     private let session: URLSession
+    /// Set by `stop()` under `stateLock` before the session is invalidated. A task created on an
+    /// invalidated session raises an uncaught NSException, and the server's threads can still be
+    /// inside a request when the relay is stopped (a stop or a reopen while AVPlayer fetches).
+    private var stopped = false
 
     private let heldBodyLimit: Int
     private let pendingLimit: Int
@@ -84,8 +89,16 @@ final class HLSOriginRelay: @unchecked Sendable {
     }
     private var _cappedFetchCount = 0
 
+    /// `LoadOptions.timelineOrigin`: every media playlist this relay serves gets the gap prefix that
+    /// puts the stream on the item's timeline (`RemoteHLSTimelineGap`). nil serves them as rewritten.
+    let timelineOrigin: Double?
+    let gainMedia: LegacyHLSGainMedia?
+
     init(maximumHeldBodyBytes: Int = HLSOriginRelay.maximumHeldBodyBytes,
-         maximumPendingBytes: Int = HLSOriginRelay.maximumPendingBytes) {
+         maximumPendingBytes: Int = HLSOriginRelay.maximumPendingBytes,
+         timelineOrigin: Double? = nil, gainMedia: LegacyHLSGainMedia? = nil) {
+        self.timelineOrigin = timelineOrigin
+        self.gainMedia = gainMedia
         heldBodyLimit = maximumHeldBodyBytes
         pendingLimit = maximumPendingBytes
         let config = URLSessionConfiguration.ephemeral
@@ -95,9 +108,13 @@ final class HLSOriginRelay: @unchecked Sendable {
         config.timeoutIntervalForResource = 120
         session = URLSession(
             configuration: config, delegate: EngineTLS.sessionDelegate, delegateQueue: nil)
+        gainMedia?.relay = self
     }
 
     func stop() {
+        stateLock.lock()
+        stopped = true
+        stateLock.unlock()
         session.invalidateAndCancel()
     }
 
@@ -209,9 +226,9 @@ final class HLSOriginRelay: @unchecked Sendable {
 
     /// The local address standing in for `origin`. Does not admit it.
     func localURL(
-        for origin: URL, host: String = "127.0.0.1", port: UInt16, token: String
+        for origin: URL, host: String = "127.0.0.1", port: UInt16, token: String, imports: [String: String] = [:]
     ) -> URL? {
-        guard let reference = seal(origin) else { return nil }
+        guard let reference = seal(origin, imports: imports) else { return nil }
         return URL(
             string: "http://\(host):\(port)/\(token)\(Self.route)?\(Self.referenceQueryKey)=\(reference)")
     }
@@ -229,12 +246,15 @@ final class HLSOriginRelay: @unchecked Sendable {
         var carried: [String] = []
         for field in query.split(separator: "&") {
             let pair = field.split(separator: "=", maxSplits: 1)
+            // Keep blocking reloads, but request the full live window so the
+            // selected-fragment decoder also receives inherited key/map state.
+            if gainMedia != nil, pair.first == "_HLS_skip" { continue }
             guard pair.count == 2, pair[0] == Self.referenceQueryKey else {
                 carried.append(String(field))
                 continue
             }
             guard let opened = open(String(pair[1])) else { return nil }
-            origin = opened
+            origin = opened.url
         }
         guard let origin else { return nil }
         guard !carried.isEmpty,
@@ -253,8 +273,21 @@ final class HLSOriginRelay: @unchecked Sendable {
     /// reference: a live playlist refreshed every few seconds names the same segment by the same
     /// local URL each time. Equal plaintexts are the only nonce reuse, and they reveal nothing
     /// beyond their equality. base64url without padding, which a query carries as it stands.
-    private func seal(_ origin: URL) -> String? {
-        let plaintext = Data(origin.absoluteString.utf8)
+    private struct ResourceReference: Codable {
+        let url: URL
+        let imports: [String: String]
+    }
+
+    private func seal(_ origin: URL, imports: [String: String]) -> String? {
+        let plaintext: Data
+        if imports.isEmpty {
+            plaintext = Data(origin.absoluteString.utf8)
+        } else {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            guard let data = try? encoder.encode(ResourceReference(url: origin, imports: imports)) else { return nil }
+            plaintext = data
+        }
         let derived = HMAC<SHA256>.authenticationCode(for: plaintext, using: nonceKey)
         guard let nonce = try? AES.GCM.Nonce(data: Data(derived).prefix(12)),
             let sealed = try? AES.GCM.seal(plaintext, using: sealingKey, nonce: nonce),
@@ -266,17 +299,18 @@ final class HLSOriginRelay: @unchecked Sendable {
             .replacingOccurrences(of: "=", with: "")
     }
 
-    private func open(_ reference: String) -> URL? {
+    private func open(_ reference: String) -> ResourceReference? {
         var base64 = reference
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
         base64 += String(repeating: "=", count: (4 - base64.count % 4) % 4)
         guard let combined = Data(base64Encoded: base64),
             let box = try? AES.GCM.SealedBox(combined: combined),
-            let plaintext = try? AES.GCM.open(box, using: sealingKey),
-            let string = String(data: plaintext, encoding: .utf8), !string.isEmpty
+            let plaintext = try? AES.GCM.open(box, using: sealingKey)
         else { return nil }
-        return URL(string: string)
+        if plaintext.first == UInt8(ascii: "{") { return try? JSONDecoder().decode(ResourceReference.self, from: plaintext) }
+        guard let string = String(data: plaintext, encoding: .utf8), !string.isEmpty, let url = URL(string: string) else { return nil }
+        return ResourceReference(url: url, imports: [:])
     }
 
     /// The authority a rewritten playlist should point its sub-resources at: whatever the
@@ -296,6 +330,41 @@ final class HLSOriginRelay: @unchecked Sendable {
     }
 
     // MARK: - Serving
+
+    /// Only the decoder worker calls this, for an indexed resource which has
+    /// fallen out of the byte cache. Reuse playback's credential scope and pacer.
+    func recoverGainResource(_ resource: LegacyHLSGainMedia.Resource, limit: Int) throws -> Data? {
+        guard let key = Self.originKey(for: resource.url),
+              stateLock.withLock({ !stopped && allowedOrigins.contains(key) }),
+              gainMedia?.accepts(resource.url, length: 0) == true else { return nil }
+        let body = OSAllocatedUnfairLock(initialState: (status: 0, location: String?.none, data: Data()))
+        let range = resource.range
+        let sink = Sink(head: { status, _, location, length in
+            guard length <= limit else { return false }
+            body.withLock { $0.status = status; $0.location = location }
+            if status == 200 { return true }
+            return status == 206 && range != nil && range?.offset == location.flatMap(HLSByteRange.contentRangeStart)
+        }, body: { chunk in
+            body.withLock {
+                guard $0.data.count <= limit - chunk.count else { return false }
+                $0.data.append(chunk)
+                return true
+            }
+        })
+        let response = fetch(origin: resource.url, headers: upstreamHeaders(for: resource.url),
+                             range: range?.requestHeaderValue, sink: sink, gainRecovery: true)
+        let data: Data
+        switch response {
+        case .streamed(true):
+            let result = body.withLock { $0 }
+            data = try range?.segmentBytes(from: result.data, status: result.status, contentRange: result.location) ?? result.data
+        case .held(let result) where (200..<300).contains(result.status):
+            data = try range?.segmentBytes(from: result.body, status: result.status, contentRange: result.contentRange) ?? result.body
+        default: throw URLError(.cannotLoadFromNetwork)
+        }
+        gainMedia?.store(data, url: resource.url, range: resource.range)
+        return data
+    }
 
     /// How a streamed answer reaches the socket. `head` is called once, then `body` for every chunk
     /// as it arrives off the wire. Both answer false when the write failed, which ends the transfer.
@@ -351,7 +420,8 @@ final class HLSOriginRelay: @unchecked Sendable {
             // asked again here rather than inferred from the hold, because a body of unstated length
             // is held too and a chunked segment is not text to rewrite.
             guard (200..<300).contains(fetched.status),
-                Self.looksLikePlaylist(url: origin, contentType: fetched.contentType)
+                (Self.looksLikePlaylist(url: origin, contentType: fetched.contentType)
+                 || Self.looksLikePlaylist(url: fetched.finalURL, contentType: fetched.contentType))
             else {
                 return .answer(
                     Response(
@@ -359,9 +429,23 @@ final class HLSOriginRelay: @unchecked Sendable {
                         contentType: fetched.contentType ?? "application/octet-stream",
                         contentRange: fetched.contentRange))
             }
-            let rewritten = rewritePlaylist(
-                String(decoding: fetched.body, as: UTF8.self), relativeTo: origin,
-                authority: Self.rewriteAuthority(host: host), port: port, token: token)
+            let original = String(decoding: fetched.body, as: UTF8.self)
+            guard let field = query.split(separator: "&").first(where: { $0.hasPrefix("ref=") }),
+                  let reference = open(String(field.dropFirst(4))),
+                  let expanded = try? HLSPlaylistVariables(original, origin: fetched.finalURL, imports: reference.imports) else {
+                return .answer(Response(status: 502, body: Data(), contentType: "text/plain", contentRange: nil))
+            }
+            if let gainMedia {
+                // Blocking reload query fields identify a request, not another rendition.
+                gainMedia.observe(playlist: expanded.body, url: reference.url, base: fetched.finalURL)
+            }
+            var rewritten = rewritePlaylist(
+                expanded.body, relativeTo: fetched.finalURL,
+                authority: Self.rewriteAuthority(host: host), port: port, token: token, definitions: expanded.definitions)
+            // After the rewrite, so the gap entries keep their relative, local-only URIs.
+            if let timelineOrigin {
+                rewritten = RemoteHLSTimelineGap.prefixed(rewritten, origin: timelineOrigin)
+            }
             // A rewritten body has a different length than the range that produced it, so the
             // partial framing cannot survive. Playlists are small and nothing ranges them.
             return .answer(
@@ -382,6 +466,7 @@ final class HLSOriginRelay: @unchecked Sendable {
     // MARK: - Upstream
 
     private struct Fetched {
+        let finalURL: URL
         let status: Int
         let body: Data
         let contentType: String?
@@ -427,7 +512,7 @@ final class HLSOriginRelay: @unchecked Sendable {
     /// engine makes. Without that, an origin metering the reader would be paced on one path and
     /// asked freely on this one, and a 429 answered to the player would never arm the pacer that
     /// the reader and the subtitle prefetcher already read.
-    private func fetch(origin: URL, headers: [String: String], range: String?, sink: Sink)
+    private func fetch(origin: URL, headers: [String: String], range: String?, sink: Sink, gainRecovery: Bool = false)
         -> Upstream
     {
         var request = URLRequest(engineURL: origin)
@@ -447,7 +532,14 @@ final class HLSOriginRelay: @unchecked Sendable {
             self._cappedFetchCount += 1
             self.stateLock.unlock()
         }
+        // Created under the lock `stop()` takes, so no task is made on a session it invalidated.
+        stateLock.lock()
+        guard !stopped else {
+            stateLock.unlock()
+            return .failed
+        }
         let task = session.dataTask(with: request)
+        stateLock.unlock()
         task.delegate = pump
         task.resume()
         defer { pump.abandon(); task.cancel() }
@@ -472,8 +564,24 @@ final class HLSOriginRelay: @unchecked Sendable {
         // A length the origin did not state cannot be framed for the player without buffering the
         // body to measure it, and a playlist has to be read whole to be rewritten at all.
         let declaredLength = http.expectedContentLength
+        let finalURL = http.url ?? origin
         let isPlaylist = Self.looksLikePlaylist(url: origin, contentType: contentType)
+            || Self.looksLikePlaylist(url: finalURL, contentType: contentType)
         let isSuccess = (200..<300).contains(http.statusCode)
+        let reserved = !gainRecovery && !isPlaylist && isSuccess && gainMedia?.reserve(origin, length: declaredLength) == true
+        defer { if reserved { gainMedia?.release(declaredLength) } }
+        let capture = reserved || (!gainRecovery && !isPlaylist && isSuccess && declaredLength < 0
+            && gainMedia?.accepts(origin, length: declaredLength) == true)
+        func retainMedia(_ body: Data) {
+            guard capture else { return }
+            if http.statusCode == 200 {
+                gainMedia?.store(body, url: origin, range: nil, reservation: reserved ? Int(declaredLength) : 0)
+            } else if http.statusCode == 206, let parsed = contentRange.flatMap(ContentRange.init),
+                      let offset = Int(exactly: parsed.start), parsed.length == body.count {
+                gainMedia?.store(body, url: origin, range: .init(offset: offset, length: body.count),
+                                 reservation: reserved ? Int(declaredLength) : 0)
+            }
+        }
         let mustHold = declaredLength < 0 || !isSuccess || isPlaylist
         guard !mustHold else {
             let limit = isPlaylist ? min(Self.maximumHeldPlaylistBytes, heldBodyLimit) : heldBodyLimit
@@ -483,7 +591,7 @@ final class HLSOriginRelay: @unchecked Sendable {
                         + "\(limit) bytes; not holding it", category: .hlsServer)
                 if isSuccess { return .failed }
                 return .held(
-                    Fetched(status: http.statusCode, body: Data(), contentType: contentType,
+                    Fetched(finalURL: finalURL, status: http.statusCode, body: Data(), contentType: contentType,
                             contentRange: contentRange))
             }
             if let error = pump.awaitFailure() {
@@ -492,21 +600,28 @@ final class HLSOriginRelay: @unchecked Sendable {
                 note(failure: error, origin: origin)
                 return .failed
             }
+            retainMedia(body)
             return .held(
-                Fetched(status: http.statusCode, body: body, contentType: contentType,
+                Fetched(finalURL: finalURL, status: http.statusCode, body: body, contentType: contentType,
                         contentRange: contentRange))
         }
 
         guard sink.head(http.statusCode, contentType ?? "application/octet-stream", contentRange,
                         Int(declaredLength))
         else { return .streamed(ok: false) }
-        let written = pump.drain(into: sink.body)
+        var copy = Data()
+        let written = pump.drain { chunk in
+            guard sink.body(chunk) else { return false }
+            if capture, copy.count <= declaredLength - Int64(chunk.count) { copy.append(chunk) }
+            return true
+        }
         // A transport error after the head is already out leaves the body short of the length that
         // was promised, so the answer cannot be finished; the server closes the connection on false.
         if let error = pump.awaitFailure() {
             note(failure: error, origin: origin)
             return .streamed(ok: false)
         }
+        if written, capture, copy.count == declaredLength { retainMedia(copy) }
         return .streamed(ok: written)
     }
 
@@ -541,14 +656,17 @@ final class HLSOriginRelay: @unchecked Sendable {
     ///   to the origin for a rendition only this engine has.
     func rewritePlaylist(
         _ playlist: String, relativeTo origin: URL, authority: String = "127.0.0.1",
-        port: UInt16, token: String, absoluteOnly: Bool = false
+        port: UInt16, token: String, absoluteOnly: Bool = false, definitions: [String: String] = [:]
     ) -> String {
         var discovered = Set<String>()
-        let rewriteOne: (String) -> String = { raw in
+        let isMaster = !definitions.isEmpty && (playlist.contains("#EXT-X-STREAM-INF:") || playlist.contains("#EXT-X-I-FRAME-STREAM-INF:"))
+        let rewriteOne: (String, Bool) -> String = { raw, isPlaylist in
             if absoluteOnly, URL(string: raw)?.host == nil { return raw }
+            // These are handled by the player itself, not fetched as HTTP resources.
+            if let scheme = URL(string: raw)?.scheme?.lowercased(), ["skd", "data"].contains(scheme) { return raw }
             guard let resolved = URL(string: raw, relativeTo: origin)?.absoluteURL,
                 let local = self.localURL(
-                    for: resolved, host: authority, port: port, token: token)
+                    for: resolved, host: authority, port: port, token: token, imports: isMaster && isPlaylist ? definitions : [:])
             else { return raw }
             if let key = Self.originKey(for: resolved) { discovered.insert(key) }
             return local.absoluteString
@@ -564,9 +682,10 @@ final class HLSOriginRelay: @unchecked Sendable {
             if trimmed.isEmpty {
                 output.append(line)
             } else if trimmed.hasPrefix("#") {
-                output.append(Self.rewriteURIAttribute(in: line, using: rewriteOne))
+                let child = trimmed.hasPrefix("#EXT-X-MEDIA:") || trimmed.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") || trimmed.hasPrefix("#EXT-X-IMAGE-STREAM-INF:")
+                output.append(Self.rewriteURIAttribute(in: line) { rewriteOne($0, child) })
             } else {
-                output.append(rewriteOne(trimmed))
+                output.append(rewriteOne(trimmed, true))
             }
         }
 

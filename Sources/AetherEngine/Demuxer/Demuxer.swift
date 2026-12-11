@@ -371,6 +371,9 @@ public final class Demuxer: @unchecked Sendable {
     /// Test seam: invoked with `Thread.isMainThread` whenever this `Demuxer` tears down a live
     /// `formatContext` or `avioProvider` (either in `close()` or when `probeStreams` unwinds).
     var onResourceTeardownForTesting: (@Sendable (_ onMainThread: Bool) -> Void)?
+    #if DEBUG
+    var onMarkClosedForTesting: (@Sendable () -> Void)?
+    #endif
     private var _avioProvider: AVIOProvider?
     private var avioProvider: AVIOProvider? {
         get {
@@ -914,7 +917,7 @@ public final class Demuxer: @unchecked Sendable {
     /// DVD/BD ISOs to VOB/MPEGTS concat streams unless the reader opts out via
     /// `discImageProbeEnabled`. A `DiscDirectoryReader` is a disc whatever that flag
     /// says (AE#1028): the flag gates signature reads, and a folder has no bytes to read.
-    func open(reader: IOReader, formatHint: String? = nil, profile: DemuxerOpenProfile = .playback, isLive: Bool = false, selectTitleID: Int? = nil, discCacheKey: String? = nil) throws {
+    func open(reader: IOReader, formatHint: String? = nil, profile: DemuxerOpenProfile = .playback, isLive: Bool = false, selectTitleID: Int? = nil, discCacheKey: String? = nil, ignoreFragmentEditList: Bool = false) throws {
         if isCloseRequested { throw DemuxerError.openFailed(code: -1) }
         self.openProfile = profile
         beginOpenTiming()
@@ -948,7 +951,7 @@ public final class Demuxer: @unchecked Sendable {
         }
         let bridge = CustomIOReaderBridge(reader: reader, preservesSourcePosition: isLive)
         let inputFormat: UnsafePointer<AVInputFormat>? = formatHint.flatMap { av_find_input_format($0) }
-        try openWithProvider(bridge, inputFormat: inputFormat, isLive: isLive)
+        try openWithProvider(bridge, inputFormat: inputFormat, isLive: isLive, ignoreFragmentEditList: ignoreFragmentEditList)
     }
 
     /// A remote disc image (ISO 9660 / UDF / BDMV) by URL extension, or an extensionless URL this
@@ -1142,7 +1145,8 @@ public final class Demuxer: @unchecked Sendable {
     private func openWithProvider(
         _ provider: AVIOProvider,
         inputFormat: UnsafePointer<AVInputFormat>? = nil,
-        isLive: Bool = false
+        isLive: Bool = false,
+        ignoreFragmentEditList: Bool = false
     ) throws {
         // Audit DMX-102: the provider is published BEFORE it connects, under the same lock that
         // decides "already closed", so a `markClosed()` that lands during the connect (up to 15 s on
@@ -1265,6 +1269,7 @@ public final class Demuxer: @unchecked Sendable {
             av_dict_set(&opts, "codec_whitelist", "aether_no_decoders", 0)
         }
         if fragmentRandomAccess != nil { av_dict_set(&opts, "lazy_frag_index", "1", 0) }
+        if ignoreFragmentEditList { av_dict_set(&opts, "ignore_editlist", "1", 0) }
         // URL is nil because pb is already bound. When a live HTTP open verified aligned MPEG-TS
         // or M2TS sync bytes in its initial prefix, pass an explicit mpegts input format so
         // avformat_open_input skips av_probe_input_buffer2's multi-kilobyte probe read.
@@ -3667,6 +3672,55 @@ public final class Demuxer: @unchecked Sendable {
         return av_find_default_stream_index(ctx)
     }
 
+    /// The stream a side reader should measure a seek to `seconds` against, chosen from the subtitle
+    /// streams it reads (`candidates`). -1 hands the choice to libavformat (video in practice).
+    ///
+    /// AE#1142: an anchor is only usable where its own index reaches. `matroska_read_seek` clamps
+    /// the target up to the anchor's FIRST entry, so a forced track whose first cue is at 900 s
+    /// sent a seek to 6 s to 900 s and nothing in between was read; at or past its LAST entry it
+    /// parses clusters forward until a new one appears, which for a track with no later cue is a
+    /// read to EOF. `mov_seek_stream` clamps to sample 0 the same way. And a usable sparse anchor
+    /// still lands on ITS last cue before the target, which can be minutes back.
+    ///
+    /// The rule is therefore this. Among the streams whose index brackets the target, the earliest
+    /// landing inside `landingWindowSeconds` wins, which keeps a line that is still on screen
+    /// (#234). Without one it is -1: a landing further back is a line that has ended, and video
+    /// lands next to the target. Streams with no index entries (nothing parsed yet, or a container
+    /// that builds it while reading) keep the old rule, the lowest index, but only when no
+    /// candidate has an index.
+    func sideReaderSeekAnchor(among candidates: some Sequence<Int32>, forSeconds seconds: Double,
+                              landingWindowSeconds: Double = AetherEngine.subtitleDrainBackscanSeconds)
+        -> Int32 {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        guard let ctx = formatContext else { return -1 }
+        var unindexed: Int32?
+        var anyIndexed = false
+        var earliestInWindow: (index: Int32, landing: Double)?
+        for index in candidates.sorted() {
+            guard index >= 0, index < Int32(ctx.pointee.nb_streams),
+                  let stream = ctx.pointee.streams[Int(index)] else { continue }
+            let count = avformat_index_get_entries_count(stream)
+            guard count > 0 else {
+                if unindexed == nil { unindexed = index }
+                continue
+            }
+            anyIndexed = true
+            let tb = stream.pointee.time_base
+            guard let target = Self.ticks(forSeconds: seconds, timeBase: tb) else { continue }
+            let found = av_index_search_timestamp(stream, target, AVSEEK_FLAG_BACKWARD)
+            guard found >= 0, found < count - 1,
+                  let entry = avformat_index_get_entry(stream, found) else { continue }
+            let landing = Double(entry.pointee.timestamp) * Double(tb.num) / Double(tb.den)
+            if seconds - landing <= landingWindowSeconds,
+               earliestInWindow.map({ landing < $0.landing }) ?? true {
+                earliestInWindow = (index, landing)
+            }
+        }
+        if let pick = earliestInWindow { return pick.index }
+        return anyIndexed ? -1 : (unindexed ?? -1)
+    }
+
     /// Seek with AVIO read deadline. Returns true if completed; false if aborted.
     /// Needed for VOD cue prewarm: missing/truncated MKV Cues causes matroska to
     /// degrade from "1-2 byte-range reads" into a linear half-file scan on a remote
@@ -4108,6 +4162,9 @@ public final class Demuxer: @unchecked Sendable {
     /// Fast lock-free unblock: AVIO read callback returns -1, av_read_frame returns
     /// at once. No resource freeing. Call before close() when cancelling a pump.
     func markClosed() {
+        #if DEBUG
+        onMarkClosedForTesting?()
+        #endif
         interrupt.requestClose()
         closeRequestLock.lock()
         closeRequested = true

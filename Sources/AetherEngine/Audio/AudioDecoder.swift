@@ -57,6 +57,16 @@ final class AudioDecoder: @unchecked Sendable {
 
     /// AE#923. Set before `open`; a change mid-session arrives as a new decoder or a re-anchor.
     var shaping = AudioShaping()
+    var nativeGainLayout: AudioChannelLayoutTag?
+    private var outputLayoutTag: AudioChannelLayoutTag {
+        if channels == 3, nativeGainLayout == kAudioChannelLayoutTag_MPEG_3_0_A || nativeGainLayout == kAudioChannelLayoutTag_MPEG_3_0_B {
+            return kAudioChannelLayoutTag_MPEG_3_0_A
+        }
+        if channels == 4, nativeGainLayout == kAudioChannelLayoutTag_Quadraphonic {
+            return kAudioChannelLayoutTag_Quadraphonic
+        }
+        return audioChannelLayoutTag(for: channels)
+    }
     private var shapingStage: AudioShapingStage?
 
     /// Sodalite#242: the track's loudness correction in dB, nil for none. Can change mid-session; the
@@ -233,7 +243,13 @@ final class AudioDecoder: @unchecked Sendable {
 
         var outLayout = AVChannelLayout()
         // #401: this is the order the stamped layout has to name, so both come from one place.
-        makeResamplerOutputLayout(channels, into: &outLayout)
+        if outputLayoutTag == kAudioChannelLayoutTag_MPEG_3_0_A {
+            guard av_channel_layout_from_string(&outLayout, "3.0") >= 0 else { return false }
+        } else if outputLayoutTag == kAudioChannelLayoutTag_Quadraphonic {
+            guard av_channel_layout_from_string(&outLayout, "quad") >= 0 else { return false }
+        } else {
+            makeResamplerOutputLayout(channels, into: &outLayout)
+        }
 
         // Input layout: frame's if valid, else a synthesised default. Key for TrueHD 7.1 (the frame has it right
         // after decoding even when codecpar didn't).
@@ -420,9 +436,9 @@ final class AudioDecoder: @unchecked Sendable {
             mReserved: 0
         )
 
-        let layoutTag = audioChannelLayoutTag(for: channels)
+        // The format describes the resampler's output, not the compressed track's packing.
         var layout = AudioChannelLayout(
-            mChannelLayoutTag: layoutTag,
+            mChannelLayoutTag: outputLayoutTag,
             mChannelBitmap: [],
             mNumberChannelDescriptions: 0,
             mChannelDescriptions: (AudioChannelDescription())

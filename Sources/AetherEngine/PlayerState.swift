@@ -688,6 +688,10 @@ public struct LoadOptions: Sendable, Equatable {
     /// Default false. A tuning field like `upscalesLowResolutionVideo`.
     public var upscalesFullHDVideo: Bool = false
 
+    /// Limit every enabled scaler to source pictures no wider than 1280 and no taller than 720.
+    /// Applies to the initial route and later decoded size changes. Does not limit display output.
+    public var limitsUpscalingTo720p: Bool = false
+
     /// Opt in to picture processing for HDR10 titles brighter than the display (#957). nil (the default)
     /// is off.
     ///
@@ -954,6 +958,10 @@ public struct LoadOptions: Sendable, Equatable {
     /// `dvrWindowSeconds`. Ignored for VOD.
     public var liveFastJoin: Bool = false
 
+    /// Prefer the direct host for a fast join on a probed raw SDR H.264 transport stream.
+    /// Leave off when the host needs native video presentation, including a later AirPlay handoff.
+    public var prefersDirectLiveH264: Bool = false
+
     /// Join a live HLS ingest at the oldest segment its playlist lists instead of near the live edge.
     /// Default `false` (AE#1090).
     ///
@@ -1030,6 +1038,25 @@ public struct LoadOptions: Sendable, Equatable {
     /// above an hour are capped at an hour. A session that becomes ready, fails or reroutes is never
     /// affected, only one where nothing happens at all. Default `nil` (AE#1123).
     public var nativeRemoteHLSReadinessBudgetSeconds: Double? = nil
+
+    /// The item second this HLS stream's first segment shows, for a server that restarts a remux at a
+    /// resume point and lists only what follows (Silo's `timeline_offset_seconds`). The engine presents
+    /// the stream on the item's timeline: AVPlayer's time, `currentTime`, `sourceTime`, `duration`,
+    /// seeks, `startPosition` and sidecar cue matching are all item seconds. It does that by serving every
+    /// media playlist through the local relay with `#EXT-X-GAP` entries covering `0..<origin` in front.
+    /// A seek before the origin is not performed; it is reported on `timelineGapSeek` for the host to
+    /// reopen the stream there.
+    ///
+    /// Needs `nativeRemoteHLS`, the only route that can carry the gap: a load with an origin and without
+    /// it throws `AetherEngineError.timelineOriginNeedsRemoteHLS`. nil, zero, negative and non-finite
+    /// values mean no origin. A load-identity field. Default `nil`.
+    public var timelineOrigin: Double? = nil
+
+    /// `timelineOrigin` when it is one: finite and above zero.
+    var effectiveTimelineOrigin: Double? {
+        guard let origin = timelineOrigin, origin.isFinite, origin > 0 else { return nil }
+        return origin
+    }
 
     /// Emit raw ASS event lines (`ReadOrder,Layer,Style,...,Text` including override tags) instead of plain-text extraction. Opt-in for hosts that render ASS styling themselves; pair with `TrackInfo.assHeader`. Only affects ASS / SSA codecs, on embedded and sidecar tracks alike: libavcodec normalises SubRip, WebVTT and mov_text through `ff_ass_add_rect` as well, so those carry an ASS payload the engine could emit but never does, and a session that mixes an ASS track with a SubRip one needs no reload to cross between them (AE#587). Default `false` (AetherEngine#30).
     public var preserveASSMarkup: Bool
@@ -1396,6 +1423,9 @@ public struct LoadOptions: Sendable, Equatable {
     /// Sodalite#175: `.secondary` for an engine running beside the one that owns the panel. Default `.primary`.
     public var sharedOutputRole: SharedOutputRole
 
+    /// Keep a sample source for native HLS gain on systems without decoded item output.
+    public var preparesNativeHLSVolumeGain = false
+
     /// ENGINE-INTERNAL: marks this load as a live REJOIN (`reloadAtCurrentPosition`). Not settable from the public initializer. When true, the native load path skips its explicit initial seek so AVPlayer picks edge-minus-holdback (see `LiveReloadPolicy`); without it the reloaded item can wedge in `waitingToPlay` against Jellyfin's re-served backlog. Meaningful only when `isLive` is true.
     var isLiveRejoin: Bool = false
 
@@ -1435,6 +1465,7 @@ public struct LoadOptions: Sendable, Equatable {
         upscalesLowResolutionVideo: Bool = false,
         upscaleScaler: UpscaleScaler = .automatic,
         upscalesFullHDVideo: Bool = false,
+        limitsUpscalingTo720p: Bool = false,
         videoProcessing: VideoProcessingOptions? = nil,
         matchContentEnabled: Bool = true,
         panelIsInHDRMode: Bool = false,
@@ -1460,6 +1491,7 @@ public struct LoadOptions: Sendable, Equatable {
         nativeRemoteHLS: Bool = false,
         nativeRemoteHLSIngestFallback: Bool = true,
         nativeRemoteHLSReadinessBudgetSeconds: Double? = nil,
+        timelineOrigin: Double? = nil,
         preserveASSMarkup: Bool = false,
         prepareNativeSubtitles: Bool = false,
         recognizesBitmapSubtitleText: Bool = false,
@@ -1518,6 +1550,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.upscalesLowResolutionVideo = upscalesLowResolutionVideo
         self.upscaleScaler = upscaleScaler
         self.upscalesFullHDVideo = upscalesFullHDVideo
+        self.limitsUpscalingTo720p = limitsUpscalingTo720p
         self.videoProcessing = videoProcessing
         self.matchContentEnabled = matchContentEnabled
         self.panelIsInHDRMode = panelIsInHDRMode
@@ -1543,6 +1576,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.nativeRemoteHLS = nativeRemoteHLS
         self.nativeRemoteHLSIngestFallback = nativeRemoteHLSIngestFallback
         self.nativeRemoteHLSReadinessBudgetSeconds = nativeRemoteHLSReadinessBudgetSeconds
+        self.timelineOrigin = timelineOrigin
         self.preserveASSMarkup = preserveASSMarkup
         self.prepareNativeSubtitles = prepareNativeSubtitles
         self.recognizesBitmapSubtitleText = recognizesBitmapSubtitleText

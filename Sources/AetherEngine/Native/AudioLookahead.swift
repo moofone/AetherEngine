@@ -107,13 +107,16 @@ enum AudioLookaheadPolicy {
         atRingEnd: Bool,
         sourceEnded: Bool,
         bufferedAheadSeconds: Double = .infinity,
-        resumeCushionSeconds: Double? = nil
+        resumeCushionSeconds: Double? = nil,
+        fastJoinStartup: Bool = false
     ) -> ClockAction {
         let lead = lastFedAudioPTS.isFinite ? lastFedAudioPTS - clockSeconds : 0
         if rebuffering {
             // sourceEnded: nothing more will arrive; resume and drain what is queued.
             if sourceEnded { return .resume }
-            guard lead >= rebufferResumeLeadSeconds else { return .none }
+            let requiredLead = fastJoinStartup && resumeCushionSeconds == nil
+                ? startupRebufferResumeLeadSeconds : rebufferResumeLeadSeconds
+            guard lead >= requiredLead else { return .none }
             if let cushion = resumeCushionSeconds, !(bufferedAheadSeconds >= cushion) { return .none }
             return .resume
         }
@@ -170,6 +173,13 @@ enum AudioLookaheadPolicy {
               lastFedAudioPTS.isFinite, clockSeconds.isFinite else { return nil }
         let untilUnderrun = (lastFedAudioPTS - clockSeconds - underrunPauseLeadSeconds) / Double(rate)
         return max(untilUnderrun, directLiveMinimumWaitSeconds)
+    }
+
+    /// Whether fed audio holds `targetLeadSeconds` over an armed clock: `decide`'s stop. No audio fed yet
+    /// counts as lead 0, the most starved state there is.
+    static func leadReached(lastFedAudioPTS: Double, clockSeconds: Double, targetLeadSeconds: Double) -> Bool {
+        decide(clockArmed: true, preArmPacketsFed: 0, lastFedAudioPTS: lastFedAudioPTS,
+               clockSeconds: clockSeconds, targetLeadSeconds: targetLeadSeconds) == .stop
     }
 
     static func decide(

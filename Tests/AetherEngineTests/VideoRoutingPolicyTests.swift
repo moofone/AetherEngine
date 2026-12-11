@@ -4,6 +4,22 @@ import AetherLibavcodec
 
 @Suite("VideoRoutingPolicy (#107 interlaced H.264 deinterlace routing)")
 struct VideoRoutingPolicyTests {
+    @Test("Direct fast join leaves native-only video and segmented sources to normal routing")
+    func directLiveH264Routing() {
+        var options = LoadOptions(isLive: true, liveFastJoin: true)
+        func direct(_ codec: AVCodecID, _ format: VideoFormat, custom: Bool = false, container: String? = "mpegts") -> Bool {
+            VideoRoutingPolicy.usesDirectLiveH264(options: options, isCustomSource: custom, container: container,
+                                                  codecID: codec, format: format)
+        }
+        #expect(!direct(AV_CODEC_ID_H264, .sdr))
+        options.prefersDirectLiveH264 = true
+        #expect(direct(AV_CODEC_ID_H264, .sdr))
+        #expect(!direct(AV_CODEC_ID_HEVC, .dolbyVision))
+        #expect(!direct(AV_CODEC_ID_H264, .hlg))
+        #expect(!direct(AV_CODEC_ID_H264, .sdr, custom: true))
+        #expect(!direct(AV_CODEC_ID_H264, .sdr, container: nil))
+    }
+
     @Test("interlaced H.264 routes to software for deinterlace")
     func interlacedH264Software() {
         for order in [AV_FIELD_TT, AV_FIELD_BB, AV_FIELD_TB, AV_FIELD_BT] {
@@ -65,6 +81,23 @@ struct VideoRoutingPolicyTests {
             codecID: AV_CODEC_ID_AV1, fieldOrder: AV_FIELD_PROGRESSIVE, av1Available: false))
         #expect(!VideoRoutingPolicy.requiresSoftwarePath(
             codecID: AV_CODEC_ID_AV1, fieldOrder: AV_FIELD_PROGRESSIVE, av1Available: true))
+    }
+
+    @Test("AE#1144: tvOS keeps AV1 off the hardware decoder unless a host lifts the hold",
+          .timeLimit(.minutes(3)))
+    func tvOSHoldsHardwareAV1() {
+        #expect(VideoRoutingPolicy.usesHardwareAV1(
+            hardwareDecodeSupported: true, isTVOS: false, allowedOnTVOS: false))
+        #expect(!VideoRoutingPolicy.usesHardwareAV1(
+            hardwareDecodeSupported: true, isTVOS: true, allowedOnTVOS: false))
+        #expect(VideoRoutingPolicy.usesHardwareAV1(
+            hardwareDecodeSupported: true, isTVOS: true, allowedOnTVOS: true))
+        for isTVOS in [false, true] {
+            for allowed in [false, true] {
+                #expect(!VideoRoutingPolicy.usesHardwareAV1(
+                    hardwareDecodeSupported: false, isTVOS: isTVOS, allowedOnTVOS: allowed))
+            }
+        }
     }
 
     @Test("Only AV1 routing evaluates the hardware capability probe")

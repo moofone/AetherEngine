@@ -254,6 +254,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// for video-only. For demuxed-audio sessions indexes the SIDE demuxer. Set once in `start()`;
     /// host reads this to avoid triggering a pointless reload of the track already on air.
     public private(set) var activeAudioSourceStreamIndex: Int32 = -1
+    private(set) var servedGainFormat: (channels: Int, layout: String?, sampleRate: Int)?
 
     /// Audio tracks from the side demuxer, snapshotted at `start()`. Empty for muxed-audio sessions.
     public private(set) var companionAudioTracks: [TrackInfo] = []
@@ -1796,11 +1797,11 @@ public final class HLSVideoEngine: @unchecked Sendable {
             category: .session
         )
 
-        // AV1: gated on VTCapabilityProbe.av1Available (false on all current Apple TV chips;
+        // AV1: gated on VTCapabilityProbe.av1HardwareUsable (false on every Apple TV, AE#1144;
         // load() routes AV1 to SoftwarePlaybackHost instead). VP9: excluded despite VT HW
         // decode capability because AVPlayer's HLS manifest parser rejects the `vp09` CODECS
         // attribute; load() routes VP9 to SoftwarePlaybackHost.
-        let av1OK = isAV1 && VTCapabilityProbe.av1Available
+        let av1OK = isAV1 && VTCapabilityProbe.av1HardwareUsable
         guard isHEVC || isH264 || av1OK else {
             throw HLSVideoEngineError.unsupportedCodec(rawCodecID: codecpar.pointee.codec_id.rawValue)
         }
@@ -2713,6 +2714,12 @@ public final class HLSVideoEngine: @unchecked Sendable {
         let servedAudioChannels: Int? = savedAudioConfig.map {
             $0.bridge?.servedChannelCount ?? Int($0.codecpar.pointee.ch_layout.nb_channels)
         }
+        servedGainFormat = savedAudioConfig.flatMap { config in
+            let parameters = config.codecpar.pointee
+            guard let channels = servedAudioChannels, channels == Int(parameters.ch_layout.nb_channels) else { return nil }
+            var layout = parameters.ch_layout
+            return (channels, Demuxer.channelLayoutDescription(&layout), Int(parameters.sample_rate))
+        }
         let servedAudioIsAtmosStreamCopy =
             audioIsAtmosStreamCopy && audioDelivery == .streamCopy && savedAudioConfig != nil
 
@@ -3126,6 +3133,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
 
     /// HDR-preserving reduced master URL (#98), subtitle-preserving fallback for the #35 cold-DV gate.
     public var reducedHDRMasterPlaylistURL: URL? { server?.reducedHDRMasterPlaylistURL }
+    var masterCarriesSupplementalCodecs: Bool { server?.masterCarriesSupplementalCodecs ?? false }
 
     /// True once the loopback server has handed out an init or media segment this session (#227). The
     /// AirPlay watchdog reads it: a receiver that refuses the manifest asks for playlists and never for a

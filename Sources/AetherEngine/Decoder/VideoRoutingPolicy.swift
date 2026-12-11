@@ -7,6 +7,12 @@ import AetherLibavutil
 /// (bwdif) can deinterlace it. tvOS AVPlayer does not deinterlace, so 1080i broadcast otherwise combs.
 enum VideoRoutingPolicy {
 
+    static func usesDirectLiveH264(options: LoadOptions, isCustomSource: Bool, container: String?,
+                                   codecID: AVCodecID, format: VideoFormat) -> Bool {
+        options.isLive && options.liveFastJoin && options.prefersDirectLiveH264 && !isCustomSource
+            && container == "mpegts" && codecID == AV_CODEC_ID_H264 && format == .sdr
+    }
+
     /// HEVC Dolby Vision profiles whose base layer is IPT-PQ-c2 and has no colour of its own: Profile 5,
     /// and Profile 20, Dolby Vision on MV-HEVC (3D). Profile 20's base view is a Profile 5 base view
     /// with a Profile 5 RPU (`dovi_tool` reads the RPU of a real sample as 5), and its second view
@@ -226,6 +232,13 @@ enum VideoRoutingPolicy {
     /// wherever hardware AV1 is missing entirely.
     static func consultsUndecodableFormatGate(codecID: AVCodecID, isLive: Bool) -> Bool {
         !isLive || codecID == AV_CODEC_ID_AV1
+    }
+
+    /// AE#1144: hardware AV1 is used where the device has it, except on tvOS unless a host lifted the
+    /// hold for a measurement (`AetherEngine.usesHardwareAV1OnTVOS`). Pure so the matrix is testable on
+    /// a Mac, which never compiles the tvOS branch of `VTCapabilityProbe.av1HardwareUsable`.
+    static func usesHardwareAV1(hardwareDecodeSupported: Bool, isTVOS: Bool, allowedOnTVOS: Bool) -> Bool {
+        hardwareDecodeSupported && (!isTVOS || allowedOnTVOS)
     }
 
     /// Audit HLS-5: Apple's hardware AV1 decoders (A17 Pro, M3 and later) decode Main profile only,
