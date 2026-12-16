@@ -4,6 +4,24 @@ import Testing
 
 @MainActor
 struct DisplayMatchingUpdateTests {
+    @Test("Plozz #347: only a transition from engine matching to fixed host output releases criteria")
+    func previewHandoff() {
+        let fullscreen = LoadOptions(matchContentEnabled: true)
+        var preview = LoadOptions(matchContentEnabled: false)
+        preview.displayCriteriaOwner = .host
+        preview.suppressDisplayCriteria = true
+        #expect(fullscreen.releasesDisplayForPreview(to: preview))
+        #expect(!preview.releasesDisplayForPreview(to: preview))
+        #expect(!preview.releasesDisplayForPreview(to: fullscreen))
+        #expect(!fullscreen.releasesDisplayForPreview(to: fullscreen))
+        var automatic = preview
+        automatic.displayCriteriaOwner = .engine // Legacy suppression delegates to AVKit.
+        #expect(!automatic.releasesDisplayForPreview(to: preview))
+        #expect(!fullscreen.releasesDisplayForPreview(to: automatic))
+        preview.matchContentEnabled = true
+        #expect(!fullscreen.releasesDisplayForPreview(to: preview))
+    }
+
     private func readyEngine(options: LoadOptions = .init()) throws -> AetherEngine {
         let engine = try AetherEngine()
         engine.setLoadedOptionsForTesting(options)
