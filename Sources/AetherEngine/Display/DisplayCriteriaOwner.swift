@@ -24,6 +24,11 @@ extension LoadOptions {
 
     var engineWritesDisplayCriteria: Bool { effectiveDisplayCriteriaOwner == .engine }
 
+    func releasesDisplayForPreview(to next: LoadOptions) -> Bool {
+        engineWritesDisplayCriteria && next.effectiveDisplayCriteriaOwner == .host
+            && !next.matchContentEnabled
+    }
+
     /// Whether a criteria write may still land inside the load, from a writer whose timing the engine does
     /// not control. Only AVKit's does; the engine's and the host's happened before the item was built.
     var awaitsInboundCriteriaWrite: Bool { effectiveDisplayCriteriaOwner == .avKit }
