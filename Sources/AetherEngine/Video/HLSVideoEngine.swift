@@ -376,6 +376,10 @@ public final class HLSVideoEngine: @unchecked Sendable {
     public var initialStartSeconds: Double?
     /// Resolved in start() from `initialStartSeconds` once the segment plan exists.
     private(set) var initialProducerBaseIndex: Int = 0
+    /// `LoadOptions.resumeSnapBackSeconds` for this session. Set before `start()`.
+    var resumeSnapBackSeconds: Double?
+    /// The keyframe start a resume snapped back to, set by start(); nil when the start stayed exact.
+    private(set) var resolvedInitialStartSeconds: Double?
     /// #941: the segment the running pump opened at, so a restart can tell whether it continues that
     /// run. restartLock.
     private var pumpRunStartIndex: Int?
@@ -2565,6 +2569,19 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 )
             } else {
                 initialProducerBaseIndex = segmentIndexForPlaylistTime(startSeconds)
+                if segmentPlan.indices.contains(initialProducerBaseIndex) {
+                    let snapped = Self.resumeSnapStart(
+                        startSeconds, segmentStart: segmentPlan[initialProducerBaseIndex].startSeconds,
+                        maxBackSeconds: resumeSnapBackSeconds,
+                        boundariesAreKeyframes: planBoundariesClaimRandomAccess)
+                    if snapped != startSeconds {
+                        resolvedInitialStartSeconds = snapped
+                        EngineLog.emit(
+                            "[HLSVideoEngine] resume snapped to the segment keyframe at "
+                            + "\(String(format: "%.3f", snapped))s from \(String(format: "%.3f", startSeconds))s",
+                            category: .session)
+                    }
+                }
                 EngineLog.emit(
                     "[HLSVideoEngine] initial producer anchored at idx=\(initialProducerBaseIndex) "
                     + "(startPosition=\(String(format: "%.2f", startSeconds))s)",
@@ -6226,14 +6243,28 @@ public final class HLSVideoEngine: @unchecked Sendable {
         }
         restartLock.lock()
         defer { restartLock.unlock() }
-        guard !segmentPlan.isEmpty else { return 0 }
+        return Self.segmentIndex(in: segmentPlan, forPlaylistTime: seconds)
+    }
+
+    /// The plan segment covering playlist time `seconds`: the last one starting at or before it.
+    nonisolated static func segmentIndex(in plan: [Segment], forPlaylistTime seconds: Double) -> Int {
+        guard !plan.isEmpty else { return 0 }
         var lo = 0
-        var hi = segmentPlan.count
+        var hi = plan.count
         while lo < hi {
             let mid = lo + (hi - lo) / 2
-            if segmentPlan[mid].startSeconds <= seconds { lo = mid + 1 } else { hi = mid }
+            if plan[mid].startSeconds <= seconds { lo = mid + 1 } else { hi = mid }
         }
-        return min(max(lo - 1, 0), segmentPlan.count - 1)
+        return min(max(lo - 1, 0), plan.count - 1)
+    }
+
+    /// Where a resume starts: its segment's keyframe when that lies within `maxBackSeconds` before it.
+    nonisolated static func resumeSnapStart(
+        _ start: Double, segmentStart: Double, maxBackSeconds: Double?, boundariesAreKeyframes: Bool
+    ) -> Double {
+        guard boundariesAreKeyframes, let maxBackSeconds, maxBackSeconds > 0,
+              segmentStart.isFinite, segmentStart < start, start - segmentStart <= maxBackSeconds else { return start }
+        return segmentStart
     }
 
     /// AE#141: whether the active producer's march can plausibly deliver the segment covering

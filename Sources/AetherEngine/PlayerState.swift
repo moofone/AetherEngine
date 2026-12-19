@@ -1470,6 +1470,25 @@ public struct LoadOptions: Sendable, Equatable {
     /// `nativeRemoteHLS` and the software path.
     public var vodStartsPromptly: Bool = false
 
+    /// Start a native VOD resume at the keyframe that opens its segment, when that keyframe is at most
+    /// this many seconds before the resume position. Defaults to `defaultResumeSnapBackSeconds`; nil
+    /// resumes at the exact position.
+    ///
+    /// An exact resume shows nothing until AVPlayer has fetched and decoded every frame from that
+    /// keyframe up to the position, which on a long GOP is tens of megabytes before the first frame.
+    /// Starting on the keyframe shows it at once. The cost is replaying up to this many seconds.
+    /// Only a plan cut on the container's own keyframe index snaps; the uniform grid, live, a
+    /// sequential origin and the software path keep the exact position. Seeks are never snapped.
+    /// A non-finite value keeps the default, since NaN would make two equal option sets compare unequal.
+    public var resumeSnapBackSeconds: Double? = LoadOptions.defaultResumeSnapBackSeconds {
+        didSet {
+            if let v = resumeSnapBackSeconds, !v.isFinite { resumeSnapBackSeconds = Self.defaultResumeSnapBackSeconds }
+        }
+    }
+
+    /// How far back a resume may start by default: about one long GOP.
+    public static let defaultResumeSnapBackSeconds: Double = 15
+
     /// Optional temporary session-cache budget. Nil retains automatic sizing; zero keeps only the working window.
     public var sessionCacheByteBudget: Int? = nil
     /// Opt-in hard total for resident AND in-flight fMP4 bytes. Unlike retention, this is not raised to the old hard window.
@@ -1510,6 +1529,7 @@ public struct LoadOptions: Sendable, Equatable {
         copy.autoplay = true
         // None of these changes a byte of a segment. `vodSegmentDuration` does, and stays in the key.
         copy.vodStartsPromptly = false
+        copy.resumeSnapBackSeconds = nil
         copy.sourceTailPrefetchBytes = nil
         copy.boundsResumedHeadFetch = false
         return copy
@@ -1792,6 +1812,7 @@ public struct LoadOptions: Sendable, Equatable {
         forwardBufferSegments: Int? = nil,
         vodSegmentDuration: Double? = nil,
         vodStartsPromptly: Bool = false,
+        resumeSnapBackSeconds: Double? = LoadOptions.defaultResumeSnapBackSeconds,
         sessionCacheByteBudget: Int? = nil,
         sessionCacheHardLimitBytes: Int? = nil,
         sessionCacheFreeReserveBytes: Int = 0,
@@ -1891,6 +1912,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.forwardBufferSegments = forwardBufferSegments
         self.vodSegmentDuration = vodSegmentDuration.flatMap { $0.isFinite ? $0 : nil }
         self.vodStartsPromptly = vodStartsPromptly
+        self.resumeSnapBackSeconds = resumeSnapBackSeconds.map { $0.isFinite ? $0 : Self.defaultResumeSnapBackSeconds }
         self.sessionCacheByteBudget = sessionCacheByteBudget
         self.sessionCacheHardLimitBytes = sessionCacheHardLimitBytes
         self.sessionCacheFreeReserveBytes = max(0, sessionCacheFreeReserveBytes)
