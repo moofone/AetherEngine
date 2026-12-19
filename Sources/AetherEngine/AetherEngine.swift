@@ -10959,7 +10959,7 @@ public final class AetherEngine: ObservableObject {
     #endif
 
     /// Sodalite#175: the panel mode belongs to every engine still playing, so a reset waits for the last one out.
-    private func resetDisplayCriteriaRespectingOthers() {
+    func resetDisplayCriteriaRespectingOthers() {
         let id = ObjectIdentifier(self)
         if SharedOutputCoordinator.shared.othersActive(besides: id) {
             let controller = displayCriteria

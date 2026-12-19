@@ -246,6 +246,13 @@ extension AetherEngine {
             return SessionOptionCorrectionOutcome(applied: applied, sessionOwned: [], rebuilt: false)
         }
 
+        // A normal rebuild preserves the HDMI mode. A fixed-output preview will
+        // never replace that request, so release it after all refusal paths and
+        // before installing the new owner. Do not reset an AVKit handoff.
+        if loadedOptions.releasesDisplayForPreview(to: proposed) {
+            resetDisplayCriteriaRespectingOthers()
+        }
+
         // Install BEFORE the rebuild, not through it: the URL branch carries these options into
         // `load`, but the custom-source branch reaches `reloadWithAudioOverride`, which reads
         // `loadedOptions` field by field at reload time and never takes a struct. One write covers
