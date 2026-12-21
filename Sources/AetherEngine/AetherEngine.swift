@@ -1730,6 +1730,14 @@ public final class AetherEngine: ObservableObject {
     func noteMediaServicesReset(lost: Bool) {
         mediaServicesResetPending = true
         dropAtmosOutputActivator()
+        // AE#1302: on tvOS 27.4 beta the audio server crashed in its resampler as soon as the session ran
+        // eight channels at 192 kHz, with no audio played at all. A reset while this load holds that
+        // transport keeps every later load off it, so a retry cannot crash it again.
+        let sendsWide = sessionSendsBitstream && (bitstreamPassthroughCodec()?.codec.channels ?? 0) > 2
+        let setUpWide = bitstreamWideTransportTouchedAt.map { Date().timeIntervalSince($0) < 10 } ?? false
+        if sendsWide || setUpWide {
+            BitstreamOutput.barWideTransports()
+        }
         EngineLog.emit(
             "[AetherEngine] #597 media services were \(lost ? "lost" : "reset"): every audio and "
             + "video object this process holds is invalid, so the next load builds fresh native and "
@@ -3277,6 +3285,19 @@ public final class AetherEngine: ObservableObject {
     /// (`checkBitstreamTransport`, `BitstreamOutput.prepare`). Cleared with every load, since the route
     /// can change between.
     var bitstreamCheckedTransports: [BitstreamTransport: Bool] = [:]
+    /// The running host sends a codec this session can no longer carry, though the track still goes as
+    /// bursts on another transport (DTS-HD whose eight channels failed on a reactivation, or DTS-HD that
+    /// steps down to its core): the next
+    /// reconcile rebuilds even though the track stays on passthrough.
+    var bitstreamTransportChangedUnderHost = false
+    /// Remote IO failures under bursts for one source (`noteBitstreamOutputFailure`). Not cleared per load,
+    /// since the rebuild it asks for is a load of the same source.
+    var bitstreamOutputFailures: (source: String, count: Int)?
+    /// An interruption took Remote IO from the bursts; its end rebuilds them (`noteBitstreamOutputFailure`).
+    var bitstreamRemoteIORetryOwed = false
+    /// When this engine last asked tvOS for an eight-channel transport or prepared one. A media services
+    /// reset within 10 s of it counts as one under that transport, even before a burst went out.
+    var bitstreamWideTransportTouchedAt: Date?
     /// This load's ruling on Continuous Audio Connection, nil until made (`resolveBitstreamContinuousAudio`).
     var bitstreamContinuousAudio: Bool?
     var bitstreamContinuousAudioCheckRunning = false
@@ -6014,9 +6035,13 @@ public final class AetherEngine: ObservableObject {
         nativeHost?.authoredPlaybackRange = nil
         nativeHost?.authoredMountPending = false
         bitstreamCheckedTransports = [:]
+        bitstreamTransportChangedUnderHost = false
+        bitstreamRemoteIORetryOwed = false
+        // Kept across a rebuild of the same source, which is what the first failure asks for.
+        if bitstreamOutputFailures?.source != trackLedgerSource { bitstreamOutputFailures = nil }
         bitstreamContinuousAudio = nil
         if !sessionPreservingReloadInFlight { bitstreamWaitingForHDMI = false }
-        if options.audioBitstreamPassthrough, !options.isLive, BitstreamOutput.hdmiOnly == false {
+        if options.sendsAnyBitstream, !options.isLive, BitstreamOutput.hdmiOnly == false {
             bitstreamWaitingForHDMI = true
         }
         // AE#792: a fresh store per load, so a header rotated on the previous session can never reach
@@ -7549,14 +7574,14 @@ public final class AetherEngine: ObservableObject {
         let initialAudioPar = probeOpened && resolvedInitialAudio >= 0
             ? probe.stream(at: resolvedInitialAudio)?.pointee.codecpar : nil
         // Asked on the software path too: the host it builds reads the answer through `bitstreamPolicy`.
-        if options.audioBitstreamPassthrough, !options.isLive, videoTranscodeCodec == nil, let apar = initialAudioPar {
+        if options.sendsAnyBitstream, !options.isLive, videoTranscodeCodec == nil, let apar = initialAudioPar {
             let rate = Int(apar.pointee.sample_rate)
             await resolveBitstreamContinuousAudio()
             await checkBitstreamTransport(
                 for: bitstreamPolicy.candidate(for: apar.pointee.codec_id, profile: apar.pointee.profile, sampleRate: rate),
                 sourceSampleRate: rate)
         }
-        if options.audioBitstreamPassthrough, !useSoftwarePath, !options.isLive, videoTranscodeCodec == nil,
+        if options.sendsAnyBitstream, !useSoftwarePath, !options.isLive, videoTranscodeCodec == nil,
            let apar = initialAudioPar,
            let passthroughCodec = bitstreamPolicy.codec(for: apar.pointee.codec_id, profile: apar.pointee.profile,
                                                         sampleRate: Int(apar.pointee.sample_rate)) {
@@ -8968,8 +8993,10 @@ public final class AetherEngine: ObservableObject {
         // spurious pause and call host.play().
         // #292: the SW/audio hosts carry that intent through their seek window now, so read it off
         // them instead of defaulting to `.playing`. Reporting playing over a host that landed paused
-        // is half of what the #292 report describes. AVPlayer-backed audio keeps the default.
-        if let nativeHost {
+        // is half of what the #292 report describes.
+        if audioAVPlayerActive, let host = audioAVPlayerHost {
+            state = host.seekLandsPlaying ? .playing : .paused
+        } else if let nativeHost {
             reconcileNativeSeekTransport(host: nativeHost, isStarved: false)
         } else if !audioAVPlayerActive, let hostIsPlaying = softwareHost?.isPlaying ?? audioHost?.isPlaying {
             state = hostIsPlaying ? .playing : .paused

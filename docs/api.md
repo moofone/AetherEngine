@@ -1,5 +1,12 @@
 # Public API reference
 
+`LoadOptions.audioBitstreamDTSHDHighBitRate` opts DTS-HD into eight-channel HDMI transport.
+It defaults to false and has no effect without `.dtsHD`. Keep the audio session untouched during
+passthrough. `isHDMIPassthroughActive` reports the selected output path, not receiver confirmation.
+See [HDMI requirements and failure handling](formats.md#bitstream-passthrough-to-the-receiver-tvos-experimental).
+
+`LoadOptions.audioBitstreamPassthroughCodecs` defaults to an empty set. Choose individual `BitstreamCodec` values (`ac3`, `eac3`, `dts`, `dtsHD`, `trueHD`), or combine `BitstreamCodec.compressed` and `BitstreamCodec.lossless`. A requested format still requires a compatible HDMI route. The two boolean shorthands are deprecated.
+
 This file lists every public surface a host app uses, and the contracts where the host has to act. The README shows the shape of an integration; this file is what you check an integration against.
 
 Every public symbol is part of the [stability contract](installation.md#stability-and-versioning). `Tests/AetherEngineTests/PublicAPIDocumentationTests.swift` fails the build when a host-facing public declaration is named nowhere in the docs, so this file cannot fall behind the code unnoticed.
@@ -2319,7 +2326,8 @@ pixels from AVPlayer can also change its displayed pixels, persisting after tap
 removal. The serial worker instead transfers each borrowed native frame into its
 own CPU-readable buffer, at most 320 x 180, without changing the source buffer or
 its attachments. SDR uses NV12, PQ/HLG uses P010, and Dolby Vision/unknown color
-uses converted half-float RGB. Conversion runs within the existing 2 Hz/four-session
+uses converted half-float RGB. Intel Macs widen these samples in software because
+Swift's `Float16` is unavailable there. Conversion runs within the existing 2 Hz/four-session
 budget, not once per decoded frame. The borrowed source can remain full resolution;
 no extra decoder, stream, or displayed processing stage is introduced.
 

@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+- **Send HDMI bitstreams through Remote IO.** Recheck passthrough on track switches, retry failed
+  output once before decoding, and keep the renderer silent while recovering. DTS-HD can use an
+  optional eight-channel transport or step down to an enabled DTS core on limited HDMI routes.
+
+- **Keep paused music paused after a seek.** The native audio path reported playing while the player was still paused, so the next play/pause command could pause it again instead of resuming.
+
+- **Build active-picture analysis on Intel Macs.** The sampler now reads half-float pixels without requiring Swift's `Float16` on Intel.
+
+- **Select HDMI passthrough per codec.** Each format can be enabled independently, including after returning to HDMI from a wireless output.
+
 - **Report the active HDMI passthrough path.** `isHDMIPassthroughActive` distinguishes the bitstream renderer from ordinary stream copy without assuming receiver support.
 
 - **Restore HDMI passthrough when wireless output ends.** A reloadable session checks the selected track and receiver again without waiting for the next title.
