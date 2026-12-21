@@ -88,6 +88,10 @@ enum VTCapabilityProbe {
     /// wrongly forces the software path. Not the question `SoftwarePlaybackHost` asks, see
     /// `HardwareDecodeVerdict`.
     static func canHardwareDecode(codecpar: UnsafePointer<AVCodecParameters>) -> Bool {
+        #if targetEnvironment(simulator)
+        // LOCAL BENCH ONLY, do not commit: let the simulator take the native route.
+        if ProcessInfo.processInfo.environment["AE_BENCH_FORCE_NATIVE"] == "1" { return true }
+        #endif
         if codecpar.pointee.codec_id == AV_CODEC_ID_AV1 {
             let av1C = codecpar.pointee.extradata.map {
                 Array(UnsafeBufferPointer(start: $0, count: Int(max(0, codecpar.pointee.extradata_size))))

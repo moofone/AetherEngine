@@ -70,6 +70,7 @@ final class SideReaderLinkGate: @unchecked Sendable {
     private let lock = NSLock()
     private var seeking = false
     private var producingCount = 0
+    private var startupHold = false
 
     init() {}
 
@@ -92,6 +93,20 @@ final class SideReaderLinkGate: @unchecked Sendable {
         lock.lock()
         producingCount = max(0, producingCount - 1)
         lock.unlock()
+    }
+
+    /// Set while a session that means to play has not rolled yet (`AetherEngine.sideReadersWaitForFirstRoll`).
+    func setStartupHold(_ hold: Bool) {
+        lock.lock()
+        startupHold = hold
+        lock.unlock()
+    }
+
+    /// Whether a side reader must wait before it opens: a seek or a session still starting.
+    var holdsOpens: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return seeking || startupHold
     }
 
     var state: (seeking: Bool, videoProducing: Bool) {
@@ -117,18 +132,22 @@ struct SideReaderLinkArbiter: Sendable {
     var valveGrantSeconds: Double = 10
     var pollNanoseconds: UInt64 = 250_000_000
 
+    private let holdsOpens: @Sendable () -> Bool
+
     init(gate: SideReaderLinkGate) {
         self.state = { gate.state }
+        self.holdsOpens = { gate.holdsOpens }
     }
 
     init(state: @escaping @Sendable () -> (seeking: Bool, videoProducing: Bool)) {
         self.state = state
+        self.holdsOpens = { state().seeking }
     }
 
     /// Whether the arbiter would hold a reader that has banked nothing yet. Used by the open path,
     /// which has no lead of its own: a session being built has read zero seconds ahead.
     func shouldDeferOpen() -> Bool {
-        state().seeking
+        holdsOpens()
     }
 
     func shouldYield(inAnchorGrace: Bool, yieldedSeconds: Double) -> Bool {

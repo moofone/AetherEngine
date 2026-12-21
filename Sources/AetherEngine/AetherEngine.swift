@@ -289,7 +289,15 @@ public final class AetherEngine: ObservableObject {
 
     /// Idempotent: assigns `playbackPhase` only when the derived value actually changes, so a flapping
     /// origin or redundant input write never fires a spurious `objectWillChange`.
+    /// Whether side readers wait to open: the session means to play and its transport has not rolled.
+    /// A session loaded paused never rolls on its own, so it does not hold them.
+    nonisolated static func sideReadersWaitForFirstRoll(state: PlaybackState, hasTransportRolled: Bool) -> Bool {
+        !hasTransportRolled && (state == .loading || state == .playing)
+    }
+
     private func recomputePlaybackPhase() {
+        sideReaderLinkGate.setStartupHold(
+            Self.sideReadersWaitForFirstRoll(state: state, hasTransportRolled: hasTransportRolled))
         let next = PlaybackPhase.derive(state: state,
                                         isBuffering: isBuffering,
                                         isSeeking: isSeeking,
