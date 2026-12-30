@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **Play live sources whose audio and video clocks start far apart (PR #1533 by @moofone).** Streams stamped minutes apart, or on
+  either side of a 33-bit wrap, now start together instead of rebuffering every second.
+
 - **A live source is closed before the next one opens.** A channel change closed the old source in the background and
   opened the next one at once, so a tuner or an IPTV plan with one connection could refuse it. A load now waits, off the
   main actor and for at most 5 s, until every request of the old source has ended. That covers a zap, a rebuild,
